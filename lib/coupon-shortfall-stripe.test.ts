@@ -87,8 +87,8 @@ function fakeStripe(opts: FakeOpts = {}) {
 
 const request: ShortfallRefundRequest = {
   subscriptionId: "sub_1UcjnYPApeZiCPK2sHXmOlmQ",
-  fromCouponId: NAV21_COUPON_ID,
-  toCouponId: NAV30_COUPON_ID,
+  previousCouponIds: [NAV21_COUPON_ID],
+  addedCouponId: NAV30_COUPON_ID,
   newPriceId: ALL_MARKETS_PRICE,
   newPriceUnitAmount: 41700,
   eventCreated: new Date(1795394148 * 1000),

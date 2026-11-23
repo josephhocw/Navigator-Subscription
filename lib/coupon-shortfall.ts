@@ -142,10 +142,14 @@ export function pickPlanChangeInvoice(
 // -----------------------------------------------------------------------------
 
 export interface ShortfallDecisionInput {
-  /** The managed coupon the subscription carried BEFORE the swap (null = none). */
-  fromCouponId: string | null;
-  /** The managed coupon it carries now. */
-  toCouponId: string | null;
+  /** Coupons the subscription carried BEFORE the sync's write. */
+  previousCouponIds: string[];
+  /**
+   * The managed coupon that applies to the new plan, when the write had to
+   * ADD it (a swap, an interval switch, or adding the missing partner of the
+   * quarterly pair). Null = nothing applicable was added.
+   */
+  addedCouponId: string | null;
   /** The new coupon's terms, from Stripe. */
   coupon: { amountOff: number | null; currency: string | null };
   newPriceId: string;
@@ -169,23 +173,27 @@ const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 /**
  * Should the subscriber get money back for the plan-change invoice, and how much?
  *
- * Only a real swap qualifies — one managed coupon replaced by a different
- * managed coupon. No coupon, an unmanaged coupon (e.g. SK50) or no change all
- * owe nothing: the coupon sync never grants a discount, so neither does this.
+ * Only when the sync had to ADD the managed coupon that applies to the new
+ * plan to a subscriber who already held a Pepperstone coupon (a swap, or the
+ * missing half of the quarterly pair). If that coupon was already attached,
+ * Stripe applied it on the invoice itself — nothing owed. No prior Pepperstone
+ * coupon owes nothing: the sync never grants a discount, so neither does this.
  */
 export function decideCouponShortfallRefund(input: ShortfallDecisionInput): ShortfallDecision {
-  const { invoice, fromCouponId, toCouponId } = input;
+  const { invoice, addedCouponId } = input;
   const invoiceId = invoice.id;
+  const previousManaged = input.previousCouponIds.filter(isManagedCoupon);
 
-  if (!fromCouponId || !toCouponId) {
-    return { kind: "nothing_owed", invoiceId, reason: "no coupon swap — the sync never grants a discount" };
+  if (previousManaged.length === 0) {
+    return { kind: "nothing_owed", invoiceId, reason: "no Pepperstone coupon before — the sync never grants one" };
   }
-  if (!isManagedCoupon(fromCouponId) || !isManagedCoupon(toCouponId)) {
-    return { kind: "nothing_owed", invoiceId, reason: "coupon not managed — left alone" };
+  if (!addedCouponId || !isManagedCoupon(addedCouponId)) {
+    return { kind: "nothing_owed", invoiceId, reason: "no managed coupon was added" };
   }
-  if (fromCouponId === toCouponId) {
-    return { kind: "nothing_owed", invoiceId, reason: "coupon unchanged — no swap" };
+  if (input.previousCouponIds.includes(addedCouponId)) {
+    return { kind: "nothing_owed", invoiceId, reason: `${couponCodeFor(addedCouponId)} was already attached` };
   }
+  const toCouponId = addedCouponId;
 
   // Idempotency first: Stripe redelivers events, and our tag means done.
   const ours = input.creditNotes.find((c) => c.reason === COUPON_SHORTFALL_REASON);
@@ -221,7 +229,7 @@ export function decideCouponShortfallRefund(input: ShortfallDecisionInput): Shor
   const charged = newLines.reduce((s, l) => s + l.amount, 0);
   const applied = newLines.reduce((s, l) => s + l.discountAmount, 0);
   const detail =
-    `${couponCodeFor(fromCouponId)} → ${couponCodeFor(toCouponId)}: ` +
+    `had ${previousManaged.map(couponCodeFor).join("+")}, added ${couponCodeFor(toCouponId)}: ` +
     `${dollars(amountOff)} × ${dollars(charged)}/${dollars(input.newPriceUnitAmount)}` +
     ` − ${dollars(applied)} already applied = ${dollars(amountCents)}`;
 

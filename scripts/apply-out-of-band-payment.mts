@@ -26,7 +26,8 @@
  */
 import Stripe from "stripe";
 import { buildLifecycle } from "../api/stripe-webhook.js";
-import { getPlanType, getBillingInterval, getPlanDisplayName, COUPON_CODES } from "../lib/plans.js";
+import { getPlanType, getBillingInterval, getPlanDisplayName } from "../lib/plans.js";
+import { couponCodeFromDiscounts } from "../lib/stripe-translator.js";
 import { formatDisplayDateSGT } from "../lib/format-date.js";
 
 const arg = (name: string): string | null => {
@@ -89,18 +90,9 @@ if (sub.status !== "active") {
   die(`subscription ${sub.id} is "${sub.status}", expected "active" after payment`);
 }
 
-const firstDiscount = sub.discounts?.[0];
-let couponCode = "";
-if (firstDiscount && typeof firstDiscount !== "string") {
-  const promo = firstDiscount.promotion_code;
-  const coupon = (firstDiscount as unknown as { coupon?: Stripe.Coupon }).coupon;
-  couponCode =
-    promo && typeof promo !== "string"
-      ? promo.code
-      : coupon
-        ? COUPON_CODES[coupon.id] ?? coupon.name ?? coupon.id
-        : "";
-}
+// The code of the discount that APPLIES to this plan — with the NAV21 + NAV30
+// pair attached, the first discount is not necessarily it.
+const couponCode = couponCodeFromDiscounts(sub.discounts, planType ?? undefined) ?? "";
 
 const periodStart = new Date(line!.period.start * 1000);
 const periodEnd = new Date(line!.period.end * 1000);

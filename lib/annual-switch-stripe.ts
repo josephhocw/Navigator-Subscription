@@ -1,6 +1,7 @@
 // lib/annual-switch-stripe.ts
 import type Stripe from "stripe";
 import { effectivePrice } from "./stripe-translator.js";
+import { getPlanType } from "./plans.js";
 import {
   AnnualPaymentFailed, type AnnualStripe, type SubscriptionSnapshot, type SwitchPlan, type SwitchResult,
 } from "./annual-switch.js";
@@ -13,6 +14,14 @@ const couponIdsOf = (sub: Stripe.Subscription): string[] =>
       return typeof c === "string" ? c : c?.id ?? null;
     })
     .filter((c): c is string => !!c);
+
+function planOrUndefined(priceId: string): string | undefined {
+  try {
+    return getPlanType(priceId);
+  } catch {
+    return undefined;
+  }
+}
 
 export class StripeAnnualClient implements AnnualStripe {
   constructor(private readonly stripe: Stripe) {}
@@ -46,7 +55,7 @@ export class StripeAnnualClient implements AnnualStripe {
       scheduleId: typeof sub.schedule === "string" ? sub.schedule : sub.schedule?.id ?? null,
       trialEnd: sub.trial_end ?? null,
       currentPeriodEnd: item.current_period_end ?? null,
-      currentEffectivePrice: effectivePrice(item.price.unit_amount ?? 0, sub.discounts),
+      currentEffectivePrice: effectivePrice(item.price.unit_amount ?? 0, sub.discounts, planOrUndefined(item.price.id)),
     };
   }
 

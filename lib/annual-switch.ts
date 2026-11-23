@@ -21,6 +21,7 @@ import {
   ANNUAL_COUPON_FOR_QUARTERLY, getPlanDisplayName,
 } from "./plans.js";
 import { verifyAnnualLink } from "./annual-link.js";
+import { desiredCouponForPlan } from "./coupon-sync.js";
 import { formatDisplayDateSGT } from "./format-date.js";
 import { escapeHtml } from "./html-escape.js";
 
@@ -107,7 +108,15 @@ export function decideSwitch(sub: SubscriptionSnapshot, nowMs: number): SwitchPl
   } catch (err) {
     return { ok: false, reason: "ineligible", detail: err instanceof Error ? err.message : String(err) };
   }
-  const couponIds = sub.couponIds.map((c) => ANNUAL_COUPON_FOR_QUARTERLY[c] ?? c);
+  // Quarterly Pepperstone coupons (one, or the NAV21 + NAV30 pair) become the
+  // ONE annual coupon for the tier: NAV70 / NAV100 are not product-restricted,
+  // so carrying both would take $170 off. Anything else is carried as is.
+  const hasQuarterlyPepperstone = sub.couponIds.some((c) => c in ANNUAL_COUPON_FOR_QUARTERLY);
+  const annualCoupon = hasQuarterlyPepperstone ? desiredCouponForPlan(planType, "year") : null;
+  const couponIds = [
+    ...(annualCoupon ? [annualCoupon] : []),
+    ...sub.couponIds.filter((c) => !(c in ANNUAL_COUPON_FOR_QUARTERLY)),
+  ];
   return {
     mode: sub.status === "trialing" ? "trialing" : "active",
     targetPriceId,

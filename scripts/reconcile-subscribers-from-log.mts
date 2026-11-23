@@ -26,6 +26,7 @@
 import { google } from "googleapis";
 import Stripe from "stripe";
 import { getPlanType } from "../lib/plans.js";
+import { effectivePrice } from "../lib/stripe-translator.js";
 
 const APPLY = process.argv.includes("--apply");
 const FROM_ROW = 2;
@@ -74,18 +75,19 @@ function parsePrice(raw: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-// Effective quarterly price after discount — mirrors effectivePrice in
-// lib/stripe-translator.ts (list price when the discount isn't expanded).
+// Effective price after the discounts that apply to the plan — the webhook's
+// own effectivePrice, so the NAV21 + NAV30 pair isn't double-counted.
 function livePrice(sub: Stripe.Subscription): number | null {
-  const unit = sub.items.data[0]?.price?.unit_amount;
+  const price = sub.items.data[0]?.price;
+  const unit = price?.unit_amount;
   if (unit === null || unit === undefined) return null;
-  const first = sub.discounts?.[0];
-  if (first && typeof first !== "string") {
-    const { amount_off, percent_off } = first.coupon ?? {};
-    if (amount_off) return (unit - amount_off) / 100;
-    if (percent_off) return (unit * (1 - percent_off / 100)) / 100;
+  let plan: string | undefined;
+  try {
+    plan = price?.id ? getPlanType(price.id) : undefined;
+  } catch {
+    plan = undefined;
   }
-  return unit / 100;
+  return effectivePrice(unit, sub.discounts, plan);
 }
 
 async function main() {

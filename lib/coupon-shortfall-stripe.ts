@@ -26,10 +26,10 @@ import { couponCodeFor } from "./coupon-sync.js";
 
 export interface ShortfallRefundRequest {
   subscriptionId: string;
-  /** Managed coupon before the swap. */
-  fromCouponId: string;
-  /** Managed coupon after the swap. */
-  toCouponId: string;
+  /** Managed coupons the subscription carried before the sync's write. */
+  previousCouponIds: string[];
+  /** The coupon that applies to the new plan, newly attached by that write. */
+  addedCouponId: string;
   /** The price the subscription moved TO. */
   newPriceId: string;
   /** Its full-period amount in cents. */
@@ -136,13 +136,13 @@ export class StripeShortfallRefunder implements ShortfallRefunder {
 
       invoiceId = pick.invoice.id;
       const [coupon, notes] = await Promise.all([
-        this.stripe.coupons.retrieve(req.toCouponId),
+        this.stripe.coupons.retrieve(req.addedCouponId),
         this.stripe.creditNotes.list({ invoice: invoiceId, limit: 100 }),
       ]);
 
       const decision = decideCouponShortfallRefund({
-        fromCouponId: req.fromCouponId,
-        toCouponId: req.toCouponId,
+        previousCouponIds: req.previousCouponIds,
+        addedCouponId: req.addedCouponId,
         coupon: { amountOff: coupon.amount_off ?? null, currency: coupon.currency ?? null },
         newPriceId: req.newPriceId,
         newPriceUnitAmount: req.newPriceUnitAmount,
@@ -171,7 +171,7 @@ export class StripeShortfallRefunder implements ShortfallRefunder {
         return { kind: "dry_run", invoiceId, amountCents, detail: decision.detail };
       }
 
-      const code = couponCodeFor(req.toCouponId);
+      const code = couponCodeFor(req.addedCouponId);
       const note = await this.stripe.creditNotes.create(
         {
           invoice: invoiceId,
@@ -191,7 +191,7 @@ export class StripeShortfallRefunder implements ShortfallRefunder {
           metadata: {
             reason: COUPON_SHORTFALL_REASON,
             subscription: req.subscriptionId,
-            from_coupon: couponCodeFor(req.fromCouponId),
+            had_coupons: req.previousCouponIds.map(couponCodeFor).join("+"),
             to_coupon: code,
           },
         },

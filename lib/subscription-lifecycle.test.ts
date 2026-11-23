@@ -2525,6 +2525,49 @@ describe("coupon shortfall refund (immediate upgrade across the tier boundary)",
 });
 
 // =============================================================================
+// COUPON_CHANGED with nothing visible changing. Adding the missing half of the
+// NAV21 + NAV30 pair (the coupon sync, or the stack-pepperstone-coupons
+// migration across ~86 subscribers) changes Stripe's discount list but not
+// what the subscriber pays or what col J shows. That must stay quiet: no ping,
+// no Status Log row, no sheet write.
+// =============================================================================
+describe("COUPON_CHANGED with no visible change (pair partner added)", () => {
+  test("same price and same col J code → silent", async () => {
+    const store = new FakeStore();
+    store.rows.push(makeSubscriber({ currentPlan: "HK", subscriptionPrice: 147, couponCode: "NAV21" }));
+    const log = new RecordingEventLog();
+    const notifier = new RecordingNotifier();
+    await new SubscriptionLifecycle(store, noopMailer, notifier, log, new RecordingTradingView()).apply({
+      kind: "COUPON_CHANGED",
+      stripeSubscriptionId: "sub_123",
+      newSubscriptionPrice: 147,
+      couponDiscount: true,
+      couponCode: "NAV21",
+    });
+    expect(notifier.messages).toEqual([]);
+    expect(log.entries).toEqual([]);
+    expect(store.patches).toEqual([]);
+  });
+
+  test("a real change still writes, logs and pings", async () => {
+    const store = new FakeStore();
+    store.rows.push(makeSubscriber({ currentPlan: "HK", subscriptionPrice: 168, couponCode: "" }));
+    const log = new RecordingEventLog();
+    const notifier = new RecordingNotifier();
+    await new SubscriptionLifecycle(store, noopMailer, notifier, log, new RecordingTradingView()).apply({
+      kind: "COUPON_CHANGED",
+      stripeSubscriptionId: "sub_123",
+      newSubscriptionPrice: 147,
+      couponDiscount: true,
+      couponCode: "NAV21",
+    });
+    expect(store.patches).toHaveLength(1);
+    expect(log.entries.map((e) => e.action)).toEqual(["COUPON_CHANGED"]);
+    expect(notifier.messages).toHaveLength(1);
+  });
+});
+
+// =============================================================================
 // Deferred trial welcome — live incident 2026-08-09/10. Stripe flipped the
 // 25 July cohort trialing → active at 23:59 but charged at ~01:00, so the
 // paid-invoice guard suppressed all 20 welcome emails. The unpaid flip now

@@ -35,6 +35,8 @@ import {
   type TrialStripeClient,
   type TrialSubscription,
   type SchedulePhase,
+  phaseDiscountEntryIds,
+  phaseDiscountParam,
 } from "../lib/trial-standardiser.js";
 
 // Created on demand so the env var is read at runtime, not import time.
@@ -98,12 +100,11 @@ export class LiveTrialStripe implements TrialStripeClient {
         trial: Boolean(p.trial_end && p.trial_end === p.end_date),
         // Read so the write can put them back. Omitting discounts on a phase
         // update wipes the coupon off the live subscription immediately.
-        discountCouponIds: (p.discounts ?? [])
-          .map((d) => {
-            const coupon = (d as { coupon?: string | Stripe.Coupon }).coupon;
-            return typeof coupon === "string" ? coupon : coupon?.id;
-          })
-          .filter((id): id is string => !!id),
+        // A bare `{ discount: "di_…", coupon: null }` reference is kept as
+        // its di_ id — reading only `coupon` used to drop it (phase-write trap).
+        discountCouponIds: phaseDiscountEntryIds(
+          (p.discounts ?? []) as Parameters<typeof phaseDiscountEntryIds>[0]
+        ),
       };
     });
   }
@@ -126,7 +127,7 @@ export class LiveTrialStripe implements TrialStripeClient {
         // ALWAYS explicit. Leaving this out does not mean "keep what's there" —
         // it means "this phase has no discount", and Stripe applies that to the
         // live subscription straight away.
-        discounts: p.discountCouponIds.map((coupon) => ({ coupon })),
+        discounts: p.discountCouponIds.map(phaseDiscountParam),
         ...(p.trial ? { trial: true } : {}),
       })),
     });

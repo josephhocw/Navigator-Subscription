@@ -583,3 +583,67 @@ describe("billing interval on actions", () => {
     expect(kinds).toContain("CANCELLATION_UNDONE");
   });
 });
+
+// =============================================================================
+// The quarterly Pepperstone PAIR (NAV21 + NAV30 both attached, each restricted
+// to its own products). Col I and col J must reflect the one that applies to
+// the plan, not whichever happens to be first.
+// =============================================================================
+import { effectivePrice, couponCodeFromDiscounts } from "./stripe-translator.js";
+
+describe("Pepperstone pair — price and coupon code", () => {
+  const d = (id: string, extra: Record<string, unknown> = {}) =>
+    ({ id: `di_${id}`, coupon: { id, ...extra } }) as unknown as Stripe.Discount;
+  const NAV21 = d("gcUCHGHv", { amount_off: 2100, name: "Pepperstone-21qtr-Singles" });
+  const NAV30 = d("7imb0DBR", { amount_off: 3000, name: "Pepperstone-30qtr-ComboAllMarkets" });
+  const EARLY10 = d("EARLY10", { percent_off: 10, name: "Early sign-up 10% (first quarter)" });
+
+  test("All Markets with the pair: $387, code NAV30", () => {
+    expect(effectivePrice(41700, [NAV21, NAV30], "ALL_MARKETS")).toBe(387);
+    expect(couponCodeFromDiscounts([NAV21, NAV30], "ALL_MARKETS")).toBe("NAV30");
+  });
+
+  test("HK with the pair: $147, code NAV21 (order doesn't matter)", () => {
+    expect(effectivePrice(16800, [NAV30, NAV21], "HK")).toBe(147);
+    expect(couponCodeFromDiscounts([NAV30, NAV21], "HK")).toBe("NAV21");
+  });
+
+  test("pair + EARLY10: fixed amounts first, then the percentage — $348.30", () => {
+    expect(effectivePrice(41700, [NAV21, NAV30, EARLY10], "ALL_MARKETS")).toBe(348.3);
+    expect(couponCodeFromDiscounts([NAV21, NAV30, EARLY10], "ALL_MARKETS")).toBe(
+      "NAV30 + Early sign-up 10% (first quarter)"
+    );
+  });
+
+  test("a single coupon still behaves as before", () => {
+    expect(effectivePrice(41700, [NAV30], "ALL_MARKETS")).toBe(387);
+    expect(couponCodeFromDiscounts([NAV30], "ALL_MARKETS")).toBe("NAV30");
+    expect(effectivePrice(41700, [EARLY10], "ALL_MARKETS")).toBe(375.3);
+  });
+
+  test("a wrong-tier coupon alone (pre-pair) still shows its code but doesn't discount", () => {
+    expect(effectivePrice(41700, [NAV21], "ALL_MARKETS")).toBe(417);
+    expect(couponCodeFromDiscounts([NAV21], "ALL_MARKETS")).toBe("NAV21");
+  });
+
+  test("PLAN_CHANGED with the pair records NAV30 at $387", async () => {
+    const newPrice = { id: LIVE_NEW_ALL, unit_amount: 41700 };
+    const sub = {
+      id: "sub_pair",
+      status: "active",
+      items: { data: [{ id: "si_1", price: newPrice, current_period_end: 1_822_000_000 }] },
+      discounts: [],
+    };
+    const event = updatedEvent(sub, { items: { data: [{ price: { id: US } }] } });
+    const stripe = {
+      subscriptions: { retrieve: async () => ({ ...sub, discounts: [NAV21, NAV30], latest_invoice: null }) },
+    } as unknown as Stripe;
+    const pc = (await translate(event, stripe)).find((a) => a.kind === "PLAN_CHANGED") as Extract<
+      SubscriberAction,
+      { kind: "PLAN_CHANGED" }
+    >;
+    expect(pc.newSubscriptionPrice).toBe(387);
+    expect(pc.newCouponCode).toBe("NAV30");
+    expect(pc.newCouponDiscount).toBe(true);
+  });
+});

@@ -148,8 +148,36 @@ export interface SchedulePhase {
    * lands - not at the phase flip (verified in test mode, 2026-08-07). Before
    * this field existed, moving a trial end on a schedule-managed subscriber
    * silently destroyed their Pepperstone discount.
+   *
+   * Each entry is a coupon id, or a `di_…` discount id when the phase holds a
+   * bare reference to an existing discount (`{ discount, coupon: null }` —
+   * portal-created schedules). Read with `phaseDiscountEntryIds`, written back
+   * with `phaseDiscountParam`, so a reference is resent as the same reference.
    */
   discountCouponIds: string[];
+}
+
+/** Phase `discounts` → entry ids (coupon id, else the `di_…` reference). */
+export function phaseDiscountEntryIds(
+  discounts: ReadonlyArray<{
+    coupon?: string | { id: string } | null;
+    discount?: string | { id: string } | null;
+    promotion_code?: unknown;
+  }> | null | undefined
+): string[] {
+  const out: string[] = [];
+  for (const d of discounts ?? []) {
+    const coupon = typeof d.coupon === "string" ? d.coupon : d.coupon?.id;
+    const discount = typeof d.discount === "string" ? d.discount : d.discount?.id;
+    const id = discount ?? coupon;
+    if (id) out.push(id);
+  }
+  return out;
+}
+
+/** One entry back into a phase write param. */
+export function phaseDiscountParam(id: string): { discount: string } | { coupon: string } {
+  return id.startsWith("di_") ? { discount: id } : { coupon: id };
 }
 
 /**

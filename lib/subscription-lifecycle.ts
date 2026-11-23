@@ -224,7 +224,7 @@ export class SubscriptionLifecycle {
     const header = result.destroyed
       ? `<b>🚨 Coupon sync — DISCOUNT LOST, fix by hand</b>`
       : result.applied
-        ? `<b>🏷️ Coupon swapped</b>`
+        ? `<b>🏷️ Coupons updated</b>`
         : `<b>🏷️ Coupon sync — no change</b>`;
 
     const lines = [
@@ -2097,6 +2097,20 @@ export class SubscriptionLifecycle {
     const found = await this.requireSubscription(action.stripeSubscriptionId, "Coupon changed");
     if (!found) return;
     const { primary: existing, seats } = found;
+
+    // Nothing the subscriber pays or the sheet shows has changed — e.g. the
+    // coupon sync (or the stack-pepperstone-coupons migration) added the
+    // missing half of the NAV21 + NAV30 pair, which doesn't apply to this
+    // plan. Stay quiet: a ping per partner-add would bury the real ones.
+    if (
+      existing.subscriptionPrice === action.newSubscriptionPrice &&
+      (existing.couponCode ?? "") === (action.couponCode ?? "")
+    ) {
+      console.log(
+        `COUPON_CHANGED ${existing.email}: no visible change (price ${action.newSubscriptionPrice}, code ${action.couponCode ?? "none"}) — silent`
+      );
+      return;
+    }
 
     const couponPatch: SubscriberPatch = {
       subscriptionPrice: action.newSubscriptionPrice,

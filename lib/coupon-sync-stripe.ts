@@ -5,11 +5,22 @@
 // This file drives the API: read the subscription (and its schedule), ask the
 // planner what the coupons should be, write them back, then VERIFY.
 //
-// The verify step is not optional. A phase write that omits `discounts` strips
-// the coupon off the live subscription the moment it lands (proven in test mode,
-// 2026-08-07). This module is the thing writing phases, so it is also the thing
-// that must prove it didn't destroy a discount — the same stance the trial
-// standardiser takes after the 2026-08-03 incident.
+// Two rules for every write here:
+//
+//   1. Existing discounts are resent BY ID (`{ discount: "di_…" }`), never
+//      re-created from their coupon. Re-creating a `duration: once` coupon such
+//      as EARLY10 would grant it again, and re-creating any discount drops the
+//      promotion code it was redeemed with and resets its start date.
+//
+//   2. A phase write resends every phase's FULL discount list (pair + extras).
+//      Omitting `discounts` strips every coupon off the live subscription the
+//      moment it lands (proven in test mode, 2026-08-07). A phase discount can
+//      arrive as a bare reference `{ discount: "di_…", coupon: null }` (portal-
+//      created schedules); it is resolved through the subscription's own
+//      discounts and resent as that same reference.
+//
+// The verify step is not optional: this module is the thing writing
+// discounts, so it is also the thing that must prove it didn't destroy one.
 // =============================================================================
 
 import type Stripe from "stripe";
@@ -19,6 +30,8 @@ import { flagIsDryRun } from "./telegram-groups.js";
 import {
   buildPhaseCouponPlan,
   couponCodeFor,
+  describeUpdate,
+  desiredCouponForPlan,
   isManagedCoupon,
   verdictForSubscription,
   type PhaseCouponState,
@@ -44,13 +57,14 @@ export interface CouponSyncResult {
   route: "subscription" | "schedule" | "none";
   /** Plain-text summary for the console line, Status Log and ping. */
   summary: string;
-  /** Things we deliberately refused to touch. */
+  /** Things we deliberately refused to touch, or a post-write mismatch. */
   blockers: string[];
   /** A discount disappeared as a result of our write — always a 🚨. */
   destroyed: boolean;
   /**
    * Set only when a refund of the coupon shortfall was asked for AND a live
-   * swap happened: what the refunder did (see coupon-shortfall-stripe.ts).
+   * write newly attached the coupon that applies to the new plan: what the
+   * refunder did (see coupon-shortfall-stripe.ts).
    */
   shortfall?: ShortfallOutcome;
 }
@@ -58,9 +72,10 @@ export interface CouponSyncResult {
 export interface CouponSyncOptions {
   /**
    * The immediate plan-change path only (upgrade / switch). The portal invoices
-   * the change before the swap can land, so the new coupon is missing from the
-   * proration charge; after a live swap, refund that shortfall. `eventCreated`
-   * anchors the search for the plan-change invoice.
+   * the change before any coupon write can land, so if this sync had to ADD the
+   * coupon that applies to the new plan, the proration charge went out without
+   * it; refund that shortfall. `eventCreated` anchors the invoice search.
+   * With the quarterly pair attached this never fires — it is the backstop.
    */
   refundShortfall?: { eventCreated: Date };
 }
@@ -72,7 +87,7 @@ export interface CouponSyncOptions {
 export interface CouponManager {
   readonly configured: boolean;
   /**
-   * Bring the Pepperstone coupon in line with `newPlanType`.
+   * Bring the Pepperstone coupons in line with `newPlanType`.
    *
    * `newPlanType` is the plan the subscriber is moving TO. For a scheduled
    * downgrade the subscription itself hasn't moved yet — the schedule's phases
@@ -117,33 +132,114 @@ function planFromPrice(
   }
 }
 
-function couponIdsOf(
+/** Coupon id of one expanded discount (basil API: `discount.coupon`). */
+function couponIdOfDiscount(d: string | Stripe.Discount | null | undefined): string | null {
+  if (!d || typeof d === "string") return null;
+  const coupon = (d as { coupon?: string | Stripe.Coupon | null }).coupon;
+  return typeof coupon === "string" ? coupon : coupon?.id ?? null;
+}
+
+export function couponIdsOf(
   discounts: Array<string | Stripe.Discount> | null | undefined
 ): string[] {
   const out: string[] = [];
   for (const d of discounts ?? []) {
-    if (typeof d === "string") {
-      // Unexpanded. We can't identify it, so surface it as an unmanaged coupon
-      // rather than silently dropping it from a phase rewrite.
-      out.push(d);
-      continue;
-    }
-    const coupon = d.coupon;
-    const id = typeof coupon === "string" ? coupon : coupon?.id;
+    // Unexpanded: we can't identify it, so surface the raw id as an unmanaged
+    // coupon (which blocks) rather than silently dropping it from a rewrite.
+    const id = typeof d === "string" ? d : couponIdOfDiscount(d);
     if (id) out.push(id);
   }
   return out;
 }
 
-function phaseCouponIdsOf(phase: Stripe.SubscriptionSchedule.Phase): string[] {
-  const out: string[] = [];
-  for (const d of phase.discounts ?? []) {
-    const coupon = (d as { coupon?: string | Stripe.Coupon }).coupon;
-    const id = typeof coupon === "string" ? coupon : coupon?.id;
-    if (id) out.push(id);
+type DiscountParam = { coupon: string } | { discount: string } | { promotion_code: string };
+
+/**
+ * The `discounts` param for a subscription update that leaves the subscription
+ * carrying exactly `targetCouponIds`, in that order. A coupon already attached
+ * is resent as its existing discount id; only a missing one is created.
+ */
+export function subscriptionDiscountParams(
+  discounts: Array<string | Stripe.Discount> | null | undefined,
+  targetCouponIds: string[]
+): DiscountParam[] {
+  const existing = (discounts ?? []).filter((d): d is Stripe.Discount => typeof d !== "string");
+  const used = new Set<string>();
+  return targetCouponIds.map((couponId) => {
+    const match = existing.find((d) => couponIdOfDiscount(d) === couponId && !used.has(d.id));
+    if (match) {
+      used.add(match.id);
+      return { discount: match.id };
+    }
+    return { coupon: couponId };
+  });
+}
+
+/** One phase discount: what coupon it is, and how to resend it unchanged. */
+interface PhaseEntry {
+  couponId: string;
+  param: DiscountParam;
+}
+
+function phaseEntriesOf(
+  phase: Stripe.SubscriptionSchedule.Phase,
+  subDiscounts: Array<string | Stripe.Discount> | null | undefined
+): PhaseEntry[] {
+  const byDiscountId = new Map<string, string>();
+  for (const d of subDiscounts ?? []) {
+    const cid = couponIdOfDiscount(d);
+    if (cid && typeof d !== "string") byDiscountId.set(d.id, cid);
+  }
+  const out: PhaseEntry[] = [];
+  for (const raw of phase.discounts ?? []) {
+    const e = raw as {
+      coupon?: string | Stripe.Coupon | null;
+      discount?: string | Stripe.Discount | null;
+      promotion_code?: string | Stripe.PromotionCode | null;
+    };
+    const couponRef = typeof e.coupon === "string" ? e.coupon : e.coupon?.id ?? null;
+    const discountId = typeof e.discount === "string" ? e.discount : e.discount?.id ?? null;
+    const promoId = typeof e.promotion_code === "string" ? e.promotion_code : e.promotion_code?.id ?? null;
+
+    const couponId =
+      couponRef ??
+      (e.discount && typeof e.discount !== "string" ? couponIdOfDiscount(e.discount) : null) ??
+      (discountId ? byDiscountId.get(discountId) ?? null : null) ??
+      // Unresolvable reference: keep its id so the planner blocks on it and
+      // the write resends it untouched.
+      discountId ??
+      promoId;
+    if (!couponId) continue;
+
+    const param: DiscountParam = discountId
+      ? { discount: discountId }
+      : promoId && !couponRef
+        ? { promotion_code: promoId }
+        : { coupon: couponId };
+    out.push({ couponId, param });
   }
   return out;
 }
+
+/** Resend a phase's planned coupons, reusing the phase's own entries where it had them. */
+function phaseDiscountParams(entries: PhaseEntry[], couponIds: string[]): DiscountParam[] {
+  const used = new Set<number>();
+  return couponIds.map((couponId) => {
+    const i = entries.findIndex((e, idx) => e.couponId === couponId && !used.has(idx));
+    if (i >= 0) {
+      used.add(i);
+      return entries[i].param;
+    }
+    return { coupon: couponId };
+  });
+}
+
+const sameSet = (a: readonly string[], b: readonly string[]) => {
+  const A = new Set(a);
+  const B = new Set(b);
+  return A.size === B.size && [...A].every((x) => B.has(x));
+};
+const codes = (ids: readonly string[]) => (ids.length ? ids.map(couponCodeFor).join("+") : "none");
 
 export class StripeCouponManager implements CouponManager {
   readonly configured = true;
@@ -173,7 +269,7 @@ export class StripeCouponManager implements CouponManager {
   }
 
   // ---------------------------------------------------------------------------
-  // No schedule attached — an immediate change (the upgrade path). One field.
+  // No schedule attached — the subscription's own discounts.
   // ---------------------------------------------------------------------------
   private async syncSubscription(
     sub: Stripe.Subscription,
@@ -181,11 +277,9 @@ export class StripeCouponManager implements CouponManager {
     subCouponIds: string[],
     opts?: CouponSyncOptions
   ): Promise<CouponSyncResult> {
-    const verdict = verdictForSubscription(
-      subCouponIds,
-      newPlanType,
-      intervalFromPrice(sub.items.data[0]?.price)
-    );
+    const price = sub.items.data[0]?.price;
+    const interval = intervalFromPrice(price);
+    const verdict = verdictForSubscription(subCouponIds, newPlanType, interval);
 
     switch (verdict.kind) {
       case "no_coupon":
@@ -194,7 +288,7 @@ export class StripeCouponManager implements CouponManager {
         return this.result(
           "subscription",
           false,
-          `${couponCodeFor(verdict.couponId)} already correct for ${newPlanType}`
+          `${codes(verdict.couponIds)} already correct for ${newPlanType}`
         );
       case "unmanaged":
         return this.result(
@@ -210,40 +304,47 @@ export class StripeCouponManager implements CouponManager {
           `plan "${verdict.planType}" not recognised — coupon left untouched`,
           [`unknown plan ${verdict.planType}`]
         );
-      case "swap":
+      case "update":
         break;
     }
 
-    const line = `${couponCodeFor(verdict.from)} → ${couponCodeFor(verdict.to)} for ${newPlanType}`;
+    const line = describeUpdate(verdict, newPlanType);
     if (this.dryRun) {
-      return this.result("subscription", false, `dry run — would swap ${line}`);
+      return this.result("subscription", false, `dry run — would apply ${line}`);
     }
 
     await this.stripe.subscriptions.update(sub.id, {
-      discounts: [{ coupon: verdict.to }],
+      discounts: subscriptionDiscountParams(sub.discounts, verdict.target),
       // Never re-invoice the current period for a coupon correction.
       proration_behavior: "none",
     });
 
-    const destroyed = await this.discountWasDestroyed(sub.id);
+    const check = await this.verifyAfterWrite(sub.id, verdict.target);
     const result = this.result(
       "subscription",
       true,
-      destroyed ? `swapped ${line} — BUT THE DISCOUNT IS NOW GONE` : `swapped ${line}`,
-      [],
-      destroyed
+      check.destroyed ? `${line} — BUT THE DISCOUNT IS NOW GONE` : line,
+      check.mismatch ? [check.mismatch] : [],
+      check.destroyed
     );
 
-    // The swap is in. If this was an immediate plan change, the invoice it
-    // raised was charged before the new coupon existed — refund the gap. Not
-    // after a destroyed discount: that already needs a human.
-    if (opts?.refundShortfall && this.shortfall && !destroyed) {
-      const price = sub.items.data[0]?.price;
+    // Backstop: if this write had to ADD the coupon that applies to the new
+    // plan, the plan-change invoice was charged without it — refund the gap.
+    // With the pair already on, nothing is added and this never runs.
+    const applicable = desiredCouponForPlan(newPlanType, interval);
+    if (
+      opts?.refundShortfall &&
+      this.shortfall &&
+      !check.destroyed &&
+      applicable &&
+      verdict.target.includes(applicable) &&
+      !subCouponIds.includes(applicable)
+    ) {
       try {
         result.shortfall = await this.shortfall.refund({
           subscriptionId: sub.id,
-          fromCouponId: verdict.from,
-          toCouponId: verdict.to,
+          previousCouponIds: verdict.from,
+          addedCouponId: applicable,
           newPriceId: price?.id ?? "",
           newPriceUnitAmount: price?.unit_amount ?? null,
           eventCreated: opts.refundShortfall.eventCreated,
@@ -263,8 +364,8 @@ export class StripeCouponManager implements CouponManager {
   // Schedule attached — the scheduled-downgrade path.
   //
   // Every phase is resent in full, discounts included. Omitting a phase's
-  // discounts wipes the coupon off the live subscription instantly, so there is
-  // no such thing as a partial phase write here.
+  // discounts wipes the coupons off the live subscription instantly, so there
+  // is no such thing as a partial phase write here.
   // ---------------------------------------------------------------------------
   private async syncSchedule(
     sub: Stripe.Subscription,
@@ -283,9 +384,10 @@ export class StripeCouponManager implements CouponManager {
     // shiftPhaseBoundary relies on.
     const isTrialing = sub.status === "trialing";
 
+    const entries = phases.map((p) => phaseEntriesOf(p, sub.discounts));
     const states: PhaseCouponState[] = phases.map((p, i) => ({
       planType: planFromPrice(p.items?.[0]?.price),
-      couponIds: phaseCouponIdsOf(p),
+      couponIds: entries[i].map((e) => e.couponId),
       interval: intervalFromPrice(p.items?.[0]?.price),
       isTrial: isTrialing && i === 0,
     }));
@@ -315,20 +417,22 @@ export class StripeCouponManager implements CouponManager {
           price: typeof item.price === "string" ? item.price : item.price?.id,
           quantity: item.quantity ?? 1,
         })) as Stripe.SubscriptionScheduleUpdateParams.Phase.Item[],
-        // ALWAYS explicit — see the phase-write trap.
-        discounts: plan.phaseCouponIds[i].map((coupon) => ({ coupon })),
+        // ALWAYS explicit and complete — see the phase-write trap.
+        discounts: phaseDiscountParams(entries[i], plan.phaseCouponIds[i]),
         // Forced, never inferred: the 2026-08-03 incident ended two live trials
         // because a rewrite described the trial phase as billable.
         ...(isTrialing && i === 0 ? { trial: true } : {}),
       })),
     });
 
-    const destroyed = await this.discountWasDestroyed(sub.id);
+    // The live subscription follows the CURRENT phase's discounts.
+    const check = await this.verifyAfterWrite(sub.id, plan.phaseCouponIds[0]);
     // The write must not have ended a trial either — same failure mode, same check.
     const after = await this.stripe.subscriptions.retrieve(sub.id);
     const endedTrial = isTrialing && after.status !== "trialing";
 
     const blockers = [...plan.blockers];
+    if (check.mismatch) blockers.push(check.mismatch);
     if (endedTrial) {
       blockers.push(
         `🚨 subscription is now ${after.status} — THE TRIAL WAS ENDED; void any invoice raised and restore it`
@@ -338,27 +442,36 @@ export class StripeCouponManager implements CouponManager {
     return this.result(
       "schedule",
       true,
-      destroyed ? `${summary} — BUT THE DISCOUNT IS NOW GONE` : summary,
+      check.destroyed ? `${summary} — BUT THE DISCOUNT IS NOW GONE` : summary,
       blockers,
-      destroyed || endedTrial
+      check.destroyed || endedTrial
     );
   }
 
   /**
-   * Post-write check: did the subscription lose its discount entirely?
+   * Post-write check: did the subscription lose its Pepperstone discount, or
+   * end up with a different set than we wrote?
    *
    * This is the specific catastrophe this module can cause, so it is verified
    * on every write rather than trusted.
    */
-  private async discountWasDestroyed(subscriptionId: string): Promise<boolean> {
+  private async verifyAfterWrite(
+    subscriptionId: string,
+    expected: string[]
+  ): Promise<{ destroyed: boolean; mismatch: string | null }> {
     try {
       const after = await this.stripe.subscriptions.retrieve(subscriptionId, {
         expand: ["discounts"],
       });
-      return couponIdsOf(after.discounts).filter(isManagedCoupon).length === 0;
+      const ids = couponIdsOf(after.discounts);
+      const destroyed = ids.filter(isManagedCoupon).length === 0;
+      const mismatch = sameSet(ids, expected)
+        ? null
+        : `after the write the subscription carries ${codes(ids)}, expected ${codes(expected)}`;
+      return { destroyed, mismatch };
     } catch {
       // Can't prove it's fine, so don't claim it is.
-      return true;
+      return { destroyed: true, mismatch: "could not re-read the subscription after the write" };
     }
   }
 

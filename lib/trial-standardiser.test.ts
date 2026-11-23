@@ -332,3 +332,26 @@ describe("shiftPhaseBoundary — discounts", () => {
     expect(b.discountCouponIds).toEqual([]);
   });
 });
+
+// A portal-created schedule's phase discount can be a bare reference
+// `{ discount: "di_…", coupon: null }` (seen live 2026-11-22, row 293). Reading
+// only `coupon` dropped it, so the rewrite omitted that discount — the
+// phase-write trap. With the NAV21 + NAV30 pair this would strip a coupon.
+import { phaseDiscountEntryIds, phaseDiscountParam } from "./trial-standardiser.js";
+
+describe("phase discount entries (coupon or discount reference)", () => {
+  it("keeps a discount reference with a null coupon, and coupons by id", () => {
+    expect(
+      phaseDiscountEntryIds([
+        { coupon: null, discount: "di_abc", promotion_code: null },
+        { coupon: "7imb0DBR", discount: null, promotion_code: null },
+        { coupon: { id: "EARLY10" }, discount: null },
+      ])
+    ).toEqual(["di_abc", "7imb0DBR", "EARLY10"]);
+  });
+
+  it("resends a di_ entry as a discount reference, anything else as a coupon", () => {
+    expect(phaseDiscountParam("di_abc")).toEqual({ discount: "di_abc" });
+    expect(phaseDiscountParam("gcUCHGHv")).toEqual({ coupon: "gcUCHGHv" });
+  });
+});

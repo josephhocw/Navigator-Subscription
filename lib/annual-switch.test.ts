@@ -53,6 +53,10 @@ describe("decideSwitch", () => {
     expect((decideSwitch(snap({ priceId: LIVE_NEW_US, couponIds: ["gcUCHGHv"] }), NOW) as SwitchPlan).couponIds).toEqual(["NAV70"]);
     expect((decideSwitch(snap({ priceId: LIVE_NEW_US, couponIds: ["zqIA0zDQ"] }), NOW) as SwitchPlan).couponIds).toEqual(["zqIA0zDQ"]);
   });
+  it("the quarterly pair becomes the ONE annual coupon for the tier (annual coupons are unrestricted)", () => {
+    expect((decideSwitch(snap({ priceId: LIVE_NEW_US, couponIds: ["gcUCHGHv", "7imb0DBR"] }), NOW) as SwitchPlan).couponIds).toEqual(["NAV70"]);
+    expect((decideSwitch(snap({ couponIds: ["gcUCHGHv", "7imb0DBR"] }), NOW) as SwitchPlan).couponIds).toEqual(["NAV100"]);
+  });
   it("trialing -> trialing mode", () => {
     expect((decideSwitch(snap({ status: "trialing", trialEnd: 1_792_000_000 }), NOW) as SwitchPlan).mode).toBe("trialing");
   });

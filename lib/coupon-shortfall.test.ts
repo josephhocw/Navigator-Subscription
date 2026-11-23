@@ -39,8 +39,8 @@ function yoonSiongInvoice(o: Partial<InvoiceFacts> = {}): InvoiceFacts {
 
 function input(o: Partial<ShortfallDecisionInput> = {}): ShortfallDecisionInput {
   return {
-    fromCouponId: NAV21_COUPON_ID,
-    toCouponId: NAV30_COUPON_ID,
+    previousCouponIds: [NAV21_COUPON_ID],
+    addedCouponId: NAV30_COUPON_ID,
     coupon: { amountOff: 3000, currency: "sgd" },
     newPriceId: ALL_MARKETS_PRICE,
     newPriceUnitAmount: 41700,
@@ -145,19 +145,27 @@ describe("decideCouponShortfallRefund", () => {
     });
   });
 
-  test("no swap (same coupon) → nothing owed", () => {
-    const d = decideCouponShortfallRefund(input({ fromCouponId: NAV30_COUPON_ID }));
+  test("the applicable coupon was already attached (pair in place) → nothing owed", () => {
+    const d = decideCouponShortfallRefund(
+      input({ previousCouponIds: [NAV21_COUPON_ID, NAV30_COUPON_ID], addedCouponId: NAV30_COUPON_ID })
+    );
     expect(d.kind).toBe("nothing_owed");
   });
 
-  test("no coupon before → nothing owed (the sync never grants one)", () => {
-    const d = decideCouponShortfallRefund(input({ fromCouponId: null }));
-    expect(d.kind).toBe("nothing_owed");
+  test("no Pepperstone coupon before → nothing owed (the sync never grants one)", () => {
+    expect(decideCouponShortfallRefund(input({ previousCouponIds: [] })).kind).toBe("nothing_owed");
+    expect(decideCouponShortfallRefund(input({ previousCouponIds: ["SK50"] })).kind).toBe("nothing_owed");
   });
 
-  test("an unmanaged coupon on either side → nothing owed", () => {
-    expect(decideCouponShortfallRefund(input({ fromCouponId: "SK50" })).kind).toBe("nothing_owed");
-    expect(decideCouponShortfallRefund(input({ toCouponId: "SK50" })).kind).toBe("nothing_owed");
+  test("no coupon added, or an unmanaged one → nothing owed", () => {
+    expect(decideCouponShortfallRefund(input({ addedCouponId: null })).kind).toBe("nothing_owed");
+    expect(decideCouponShortfallRefund(input({ addedCouponId: "SK50" })).kind).toBe("nothing_owed");
+  });
+
+  test("partner added on a pre-pair subscriber whose upgrade really was charged short → refund", () => {
+    // NAV21 alone, HK → All Markets: the sync ADDS NAV30 (no swap), and the
+    // invoice line has no discount — the shortfall is real.
+    expect(decideCouponShortfallRefund(input())).toMatchObject({ kind: "refund", amountCents: 2988 });
   });
 
   test("line already discounted in full → nothing owed", () => {

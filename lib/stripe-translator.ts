@@ -22,6 +22,7 @@
 
 import type Stripe from "stripe";
 import { COUPON_CODES, getPlanType, getBillingInterval } from "./plans.js";
+import { couponAppliesToPlan } from "./coupon-sync.js";
 import type { BillingInterval } from "./annual-pricing.js";
 
 /**
@@ -265,9 +266,9 @@ async function translateCheckoutCompleted(
   const price = subscription.items.data[0]?.price;
   if (!price?.id) throw new Error(`No price ID on subscription ${subscriptionId}`);
   const currentPlan = getPlanType(price.id);  // e.g. "US" or "ALL_MARKETS"
-  const subscriptionPrice = effectivePrice(price.unit_amount ?? 0, subscription.discounts);
+  const subscriptionPrice = effectivePrice(price.unit_amount ?? 0, subscription.discounts, currentPlan);
   const couponDiscount = subscription.discounts.length > 0;
-  const couponCode = couponCodeFromDiscounts(subscription.discounts);
+  const couponCode = couponCodeFromDiscounts(subscription.discounts, currentPlan);
 
   // Email and name: Stripe puts them in different places depending on the
   // checkout flow. Fall through the most-reliable sources.
@@ -397,7 +398,7 @@ async function translateInvoicePaymentSucceeded(
       const sub = await stripe.subscriptions.retrieve(subscriptionId, {
         expand: ["discounts", "discounts.promotion_code"],
       });
-      couponCode = couponCodeFromDiscounts(sub.discounts);
+      couponCode = couponCodeFromDiscounts(sub.discounts, planType ?? undefined);
     } catch {
       couponCode = null;
     }
@@ -602,9 +603,13 @@ async function translateSubscriptionUpdated(
         kind: "PLAN_CHANGED",
         stripeSubscriptionId: subscription.id,
         newPlanType: getPlanType(newPrice.id),
-        newSubscriptionPrice: effectivePrice(newPrice.unit_amount ?? 0, subWithDiscounts.discounts),
+        newSubscriptionPrice: effectivePrice(
+          newPrice.unit_amount ?? 0,
+          subWithDiscounts.discounts,
+          getPlanType(newPrice.id)
+        ),
         newCouponDiscount: subWithDiscounts.discounts.length > 0,
-        newCouponCode: couponCodeFromDiscounts(subWithDiscounts.discounts),
+        newCouponCode: couponCodeFromDiscounts(subWithDiscounts.discounts, getPlanType(newPrice.id)),
         previousBillingInterval,
         billingInterval: getBillingInterval(newPrice.id),
         periodEnd: periodEndSeconds ? new Date(periodEndSeconds * 1000) : new Date(),
@@ -626,9 +631,13 @@ async function translateSubscriptionUpdated(
     actions.push({
       kind: "COUPON_CHANGED",
       stripeSubscriptionId: subscription.id,
-      newSubscriptionPrice: effectivePrice(newPrice?.unit_amount ?? 0, subWithDiscounts.discounts),
+      newSubscriptionPrice: effectivePrice(
+        newPrice?.unit_amount ?? 0,
+        subWithDiscounts.discounts,
+        planOfPriceId(newPrice?.id) ?? undefined
+      ),
       couponDiscount: hasCoupon,
-      couponCode: couponCodeFromDiscounts(subWithDiscounts.discounts),
+      couponCode: couponCodeFromDiscounts(subWithDiscounts.discounts, planOfPriceId(newPrice?.id) ?? undefined),
     });
   }
 
@@ -861,45 +870,91 @@ async function translateSubscriptionDeleted(
 // =============================================================================
 
 /**
- * Returns the effective quarterly price after applying a Stripe discount.
- * Accepts the `discounts` array from the basil API (each element may be an
- * unexpanded ID string or a full Stripe.Discount object). If the first
- * discount is not expanded, falls back to the list price.
+ * The discounts that actually reduce a charge for `planType`.
  *
- * Stripe coupons are either percentage-off (`percent_off`) or fixed-amount-off
- * (`amount_off`, in the smallest currency unit — cents — same as unit_amount),
- * never both. The Pepperstone codes (NAV21 / NAV30) are amount_off, so both
- * branches must be handled or the discounted price won't be recorded.
+ * NAV21 / NAV30 are product-restricted in Stripe (single-market vs. combo/All
+ * Markets) and since 2026-11-23 a quarterly Pepperstone subscriber carries BOTH,
+ * so "the first discount" is no longer the one that applies. Every other
+ * coupon is unrestricted. Unexpanded discounts (bare id strings) are skipped.
+ * With no planType, every expanded discount counts (legacy callers).
  */
-export function effectivePrice(
-  unitAmountCents: number,
-  discounts: Array<string | Stripe.Discount> | null | undefined
-): number {
-  const first = discounts?.[0];
-  if (!first || typeof first === "string") return unitAmountCents / 100; // not expanded
-  const coupon = first.coupon;
-
-  if (coupon?.percent_off) {
-    return Math.round(unitAmountCents * (1 - coupon.percent_off / 100)) / 100;
-  }
-  if (coupon?.amount_off) {
-    // amount_off is in cents, same unit as unit_amount. Never go below zero.
-    return Math.max(0, unitAmountCents - coupon.amount_off) / 100;
-  }
-  return unitAmountCents / 100;
+function applicableDiscounts(
+  discounts: Array<string | Stripe.Discount> | null | undefined,
+  planType: string | null | undefined
+): Stripe.Discount[] {
+  return (discounts ?? []).filter((d): d is Stripe.Discount => {
+    if (typeof d === "string" || !d.coupon) return false;
+    return planType === undefined ? true : couponAppliesToPlan(d.coupon.id, planType);
+  });
 }
 
 /**
- * Resolve the short coupon code (col J text, e.g. "NAV30") from a
- * subscription's expanded discounts. Resolution order:
+ * Returns the effective price after the discounts that apply to `planType`.
+ * Accepts the `discounts` array from the basil API (each element may be an
+ * unexpanded ID string or a full Stripe.Discount object).
+ *
+ * Stripe takes fixed amounts off first and percentages after (verified in test
+ * mode: All Markets $417 − NAV30 $30, then EARLY10 10% = $348.30), so that is
+ * the order here. `amount_off` is in cents, same unit as unit_amount.
+ */
+export function effectivePrice(
+  unitAmountCents: number,
+  discounts: Array<string | Stripe.Discount> | null | undefined,
+  planType?: string | null
+): number {
+  const applicable = applicableDiscounts(discounts, planType);
+  let cents = unitAmountCents;
+  for (const d of applicable) if (d.coupon?.amount_off) cents -= d.coupon.amount_off;
+  cents = Math.max(0, cents);
+  for (const d of applicable) {
+    if (d.coupon?.percent_off) cents = Math.round(cents * (1 - d.coupon.percent_off / 100));
+  }
+  return cents / 100;
+}
+
+/**
+ * Resolve the coupon code text (col J, e.g. "NAV30") from a subscription's
+ * expanded discounts: the codes of the discounts that APPLY to `planType`,
+ * joined with " + " (so the pair on All Markets reads "NAV30", and with the
+ * early-bird extra "NAV30 + Early sign-up 10% (first quarter)"). When nothing
+ * applies (a pre-pair wrong-tier coupon), the first discount's code is shown
+ * so the cell still says a coupon is attached.
+ *
+ * Per-discount resolution order:
  *   1. the promotion code redeemed at checkout (requires
  *      "discounts.promotion_code" in the expand list) — it IS the short code;
  *   2. the COUPON_CODES map — manually-applied coupons carry no promotion
  *      code, so known coupon IDs map to their code here;
- *   3. the coupon's name, then its ID — so an unmapped coupon still records
- *      something identifiable rather than nothing.
- * Returns null when there is no discount (or it isn't expanded).
+ *   3. the coupon's name, then its ID.
+ * Returns null when there is no discount (or none is expanded).
  */
+export function couponCodeFromDiscounts(
+  discounts: Array<string | Stripe.Discount> | null | undefined,
+  planType?: string | null
+): string | null {
+  const codeOf = (d: Stripe.Discount): string | null => {
+    const promo = d.promotion_code;
+    if (promo && typeof promo !== "string") return promo.code;
+    const coupon = d.coupon;
+    if (!coupon) return null;
+    return COUPON_CODES[coupon.id] ?? coupon.name ?? coupon.id;
+  };
+  const applicable = applicableDiscounts(discounts, planType).map(codeOf).filter((c): c is string => !!c);
+  if (applicable.length) return [...new Set(applicable)].join(" + ");
+  const first = applicableDiscounts(discounts, undefined)[0];
+  return first ? codeOf(first) : null;
+}
+
+/** Plan for a price id, or null when plans.ts doesn't know it. */
+function planOfPriceId(priceId: string | null | undefined): string | null {
+  if (!priceId) return null;
+  try {
+    return getPlanType(priceId);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Did this event already produce a same-plan quarter -> year PLAN_CHANGED
  * (the annual switch)? The lifecycle routes that to ANNUAL_SWITCH, which also
@@ -920,18 +975,6 @@ function isSamePlanAnnualSwitch(actions: SubscriberAction[], oldPriceId: string 
       a.billingInterval === "year" &&
       a.newPlanType === oldPlanType
   );
-}
-
-function couponCodeFromDiscounts(
-  discounts: Array<string | Stripe.Discount> | null | undefined
-): string | null {
-  const first = discounts?.[0];
-  if (!first || typeof first === "string") return null;
-  const promo = first.promotion_code;
-  if (promo && typeof promo !== "string") return promo.code;
-  const coupon = first.coupon;
-  if (!coupon) return null;
-  return COUPON_CODES[coupon.id] ?? coupon.name ?? coupon.id;
 }
 
 /**
