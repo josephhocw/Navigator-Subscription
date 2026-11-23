@@ -57,6 +57,7 @@ import {
   StripeCouponManager,
   type CouponManager,
 } from "../lib/coupon-sync-stripe.js";
+import { StripeShortfallRefunder } from "../lib/coupon-shortfall-stripe.js";
 
 // Build the TradingView granter. Needs the logged-in session cookie (two parts)
 // as env vars. If either is missing, fall back to a no-op that logs — the
@@ -196,10 +197,14 @@ export function buildLifecycle(): SubscriptionLifecycle {
  * Noop without a Stripe key (the lifecycle then skips the step entirely rather
  * than claiming success). Starts in dry-run: COUPON_SYNC_DRY_RUN must be the
  * literal "false" to write, same fail-safe rule as the Telegram flags.
+ *
+ * The shortfall refunder (immediate upgrades charged before the coupon swap)
+ * has its own flag, COUPON_SHORTFALL_REFUND_DRY_RUN, with the same semantics.
  */
 function buildCouponManager(): CouponManager {
   if (!process.env.STRIPE_SECRET_KEY) return new NoopCouponManager();
-  return new StripeCouponManager(stripe());
+  const client = stripe();
+  return new StripeCouponManager(client, undefined, new StripeShortfallRefunder(client));
 }
 
 // =============================================================================

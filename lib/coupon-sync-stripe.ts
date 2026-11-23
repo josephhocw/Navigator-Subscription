@@ -23,6 +23,7 @@ import {
   verdictForSubscription,
   type PhaseCouponState,
 } from "./coupon-sync.js";
+import type { ShortfallOutcome, ShortfallRefunder } from "./coupon-shortfall-stripe.js";
 
 function intervalFromPrice(
   price: string | Stripe.Price | Stripe.DeletedPrice | null | undefined
@@ -47,6 +48,21 @@ export interface CouponSyncResult {
   blockers: string[];
   /** A discount disappeared as a result of our write — always a 🚨. */
   destroyed: boolean;
+  /**
+   * Set only when a refund of the coupon shortfall was asked for AND a live
+   * swap happened: what the refunder did (see coupon-shortfall-stripe.ts).
+   */
+  shortfall?: ShortfallOutcome;
+}
+
+export interface CouponSyncOptions {
+  /**
+   * The immediate plan-change path only (upgrade / switch). The portal invoices
+   * the change before the swap can land, so the new coupon is missing from the
+   * proration charge; after a live swap, refund that shortfall. `eventCreated`
+   * anchors the search for the plan-change invoice.
+   */
+  refundShortfall?: { eventCreated: Date };
 }
 
 /**
@@ -62,7 +78,11 @@ export interface CouponManager {
    * downgrade the subscription itself hasn't moved yet — the schedule's phases
    * carry the target — so the planner reads the phases rather than this value.
    */
-  sync(subscriptionId: string, newPlanType: string): Promise<CouponSyncResult>;
+  sync(
+    subscriptionId: string,
+    newPlanType: string,
+    opts?: CouponSyncOptions
+  ): Promise<CouponSyncResult>;
 }
 
 export class NoopCouponManager implements CouponManager {
@@ -130,10 +150,17 @@ export class StripeCouponManager implements CouponManager {
 
   constructor(
     private readonly stripe: Stripe,
-    private readonly dryRun: boolean = couponSyncIsDryRun()
+    private readonly dryRun: boolean = couponSyncIsDryRun(),
+    // Refunds the coupon shortfall on an immediate plan change. Null = never
+    // (operator scripts); the webhook injects the real one.
+    private readonly shortfall: ShortfallRefunder | null = null
   ) {}
 
-  async sync(subscriptionId: string, newPlanType: string): Promise<CouponSyncResult> {
+  async sync(
+    subscriptionId: string,
+    newPlanType: string,
+    opts?: CouponSyncOptions
+  ): Promise<CouponSyncResult> {
     const sub = await this.stripe.subscriptions.retrieve(subscriptionId, {
       expand: ["discounts"],
     });
@@ -142,7 +169,7 @@ export class StripeCouponManager implements CouponManager {
 
     return scheduleId
       ? this.syncSchedule(sub, scheduleId, subCouponIds)
-      : this.syncSubscription(sub, newPlanType, subCouponIds);
+      : this.syncSubscription(sub, newPlanType, subCouponIds, opts);
   }
 
   // ---------------------------------------------------------------------------
@@ -151,7 +178,8 @@ export class StripeCouponManager implements CouponManager {
   private async syncSubscription(
     sub: Stripe.Subscription,
     newPlanType: string,
-    subCouponIds: string[]
+    subCouponIds: string[],
+    opts?: CouponSyncOptions
   ): Promise<CouponSyncResult> {
     const verdict = verdictForSubscription(
       subCouponIds,
@@ -198,13 +226,37 @@ export class StripeCouponManager implements CouponManager {
     });
 
     const destroyed = await this.discountWasDestroyed(sub.id);
-    return this.result(
+    const result = this.result(
       "subscription",
       true,
       destroyed ? `swapped ${line} — BUT THE DISCOUNT IS NOW GONE` : `swapped ${line}`,
       [],
       destroyed
     );
+
+    // The swap is in. If this was an immediate plan change, the invoice it
+    // raised was charged before the new coupon existed — refund the gap. Not
+    // after a destroyed discount: that already needs a human.
+    if (opts?.refundShortfall && this.shortfall && !destroyed) {
+      const price = sub.items.data[0]?.price;
+      try {
+        result.shortfall = await this.shortfall.refund({
+          subscriptionId: sub.id,
+          fromCouponId: verdict.from,
+          toCouponId: verdict.to,
+          newPriceId: price?.id ?? "",
+          newPriceUnitAmount: price?.unit_amount ?? null,
+          eventCreated: opts.refundShortfall.eventCreated,
+        });
+      } catch (err) {
+        // The refunder promises not to throw; this is the belt to its braces.
+        result.shortfall = {
+          kind: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------------

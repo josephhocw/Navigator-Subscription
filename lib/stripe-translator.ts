@@ -125,6 +125,11 @@ export type SubscriberAction =
       // null when the update raised no paid invoice (a plain plan change at the
       // period boundary, or a trialist's price swap).
       chargedToday: number | null;
+      // When Stripe created this event. Anchors the coupon-shortfall refund's
+      // search for the plan-change invoice (a redelivery can arrive hours
+      // later, so "now" is the wrong anchor). Absent when an operator script
+      // builds the action by hand — the refund is then skipped.
+      eventCreated?: Date;
     }
   // A coupon was applied to or removed from an existing subscription by Joseph.
   // No plan change occurred — just the discount changed.
@@ -604,6 +609,7 @@ async function translateSubscriptionUpdated(
         billingInterval: getBillingInterval(newPrice.id),
         periodEnd: periodEndSeconds ? new Date(periodEndSeconds * 1000) : new Date(),
         chargedToday,
+        ...(typeof event.created === "number" ? { eventCreated: new Date(event.created * 1000) } : {}),
       });
     }
   }

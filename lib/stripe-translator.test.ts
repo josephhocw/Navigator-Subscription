@@ -523,6 +523,29 @@ describe("billing interval on actions", () => {
     expect(pc.chargedToday).toBeNull();
   });
 
+  // The coupon shortfall refund finds the plan-change invoice by time, and a
+  // Stripe redelivery can arrive hours later — so the anchor is the event's
+  // own timestamp, never "now".
+  test("PLAN_CHANGED carries the event's created time", async () => {
+    const newPrice = { id: LIVE_NEW_ALL, unit_amount: 41700 };
+    const sub = {
+      id: "sub_c",
+      status: "active",
+      items: { data: [{ id: "si_1", price: newPrice, current_period_end: 1_822_000_000 }] },
+      discounts: [],
+    };
+    const event = {
+      ...updatedEvent(sub, { items: { data: [{ price: { id: US } }] } }),
+      created: 1795394148,
+    } as Stripe.Event;
+    const stripe = { subscriptions: { retrieve: async () => ({ ...sub, latest_invoice: null }) } } as unknown as Stripe;
+    const pc = (await translate(event, stripe)).find((a) => a.kind === "PLAN_CHANGED") as Extract<
+      SubscriberAction,
+      { kind: "PLAN_CHANGED" }
+    >;
+    expect(pc.eventCreated?.getTime()).toBe(1795394148 * 1000);
+  });
+
   // The annual switch clears a portal-scheduled cancellation in the same write.
   // The lifecycle's ANNUAL_SWITCH path owns that status flip and the email, so
   // the same event must not also emit CANCELLATION_UNDONE.

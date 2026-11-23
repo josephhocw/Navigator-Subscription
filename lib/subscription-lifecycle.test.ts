@@ -22,7 +22,9 @@ import {
   NoopCouponManager,
   type CouponManager,
   type CouponSyncResult,
+  type CouponSyncOptions,
 } from "./coupon-sync-stripe.js";
+import type { ShortfallOutcome } from "./coupon-shortfall-stripe.js";
 import type {
   Subscriber,
   SubscriberStore,
@@ -2372,6 +2374,153 @@ describe("coupon sync", () => {
     });
 
     expect(called).toBe(false);
+  });
+});
+
+// =============================================================================
+// COUPON SHORTFALL REFUND — live case 2026-11-23 (Yoon Siong). An upgrade from
+// a single market (NAV21) to All Markets invoices immediately at list price,
+// because NAV21 doesn't apply to All Markets; the NAV30 swap only lands after.
+// The coupon manager refunds the shortfall; the lifecycle's job is to ask for
+// it on the immediate plan-change path only, and to report + log the outcome.
+// =============================================================================
+describe("coupon shortfall refund (immediate upgrade across the tier boundary)", () => {
+  class ShortfallCouponManager implements CouponManager {
+    readonly configured = true;
+    calls: Array<{ subscriptionId: string; planType: string; opts?: CouponSyncOptions }> = [];
+    constructor(private readonly shortfall?: ShortfallOutcome) {}
+    async sync(subscriptionId: string, planType: string, opts?: CouponSyncOptions): Promise<CouponSyncResult> {
+      this.calls.push({ subscriptionId, planType, opts });
+      return {
+        applied: true,
+        dryRun: false,
+        route: "subscription",
+        summary: "swapped NAV21 → NAV30 for ALL_MARKETS",
+        blockers: [],
+        destroyed: false,
+        ...(this.shortfall ? { shortfall: this.shortfall } : {}),
+      };
+    }
+  }
+
+  const EVENT_CREATED = new Date(1795394148 * 1000);
+  const upgrade = (): SubscriberAction => ({
+    kind: "PLAN_CHANGED",
+    stripeSubscriptionId: "sub_123",
+    newPlanType: "ALL_MARKETS",
+    newSubscriptionPrice: 387,
+    newCouponDiscount: true,
+    newCouponCode: "NAV21",
+    billingInterval: "quarter",
+    previousBillingInterval: "quarter",
+    periodEnd: new Date("2027-02-23T00:00:00Z"),
+    chargedToday: 268.95,
+    eventCreated: EVENT_CREATED,
+  });
+
+  function setup(shortfall?: ShortfallOutcome) {
+    const store = new FakeStore();
+    store.rows.push(makeSubscriber({ currentPlan: "HK", couponCode: "NAV21" }));
+    const coupons = new ShortfallCouponManager(shortfall);
+    const log = new RecordingEventLog();
+    const notifier = new RecordingNotifier();
+    const lifecycle = new SubscriptionLifecycle(
+      store, noopMailer, notifier, log, new RecordingTradingView(), new NoopTelegramGroupRemover(), coupons
+    );
+    return { coupons, log, notifier, lifecycle };
+  }
+
+  test("an upgrade asks the coupon manager to refund any shortfall, anchored to the event time", async () => {
+    const { coupons, lifecycle } = setup();
+    await lifecycle.apply(upgrade());
+    expect(coupons.calls).toEqual([
+      { subscriptionId: "sub_123", planType: "ALL_MARKETS", opts: { refundShortfall: { eventCreated: EVENT_CREATED } } },
+    ]);
+  });
+
+  test("without an event time (operator scripts) no refund is asked for", async () => {
+    const { coupons, lifecycle } = setup();
+    const action = upgrade() as Extract<SubscriberAction, { kind: "PLAN_CHANGED" }>;
+    delete action.eventCreated;
+    await lifecycle.apply(action);
+    expect(coupons.calls[0].opts).toBeUndefined();
+  });
+
+  test("a scheduled downgrade never asks for a refund", async () => {
+    const { coupons, lifecycle } = setup();
+    await lifecycle.apply({
+      kind: "DOWNGRADE_SCHEDULED",
+      stripeSubscriptionId: "sub_123",
+      currentPlanType: "HK",
+      pendingPlanType: "HK",
+      periodEnd: Math.floor(Date.UTC(2026, 8, 1) / 1000),
+    });
+    expect(coupons.calls.every((c) => c.opts === undefined)).toBe(true);
+  });
+
+  test("refunded → ✅ ping with amount + invoice, and a COUPON_SHORTFALL_REFUND Status Log row", async () => {
+    const { log, notifier, lifecycle } = setup({
+      kind: "refunded",
+      invoiceId: "in_1UelETPApeZiCPK2ZtXJDX8e",
+      amountCents: 2988,
+      creditNoteId: "cn_1",
+      detail: "NAV30 $30.00 × 415.38/417.00",
+    });
+    await lifecycle.apply(upgrade());
+
+    const ping = notifier.messages.find((m) => m.includes("shortfall"));
+    expect(ping).toContain("✅");
+    expect(ping).toContain("$29.88");
+    expect(ping).toContain("in_1UelETPApeZiCPK2ZtXJDX8e");
+
+    const row = log.entries.find((e) => e.action === "COUPON_SHORTFALL_REFUND");
+    expect(row).toMatchObject({ email: "tan@example.com", stripeSubscriptionId: "sub_123", plan: "ALL_MARKETS" });
+    expect(row?.detail).toContain("29.88");
+    expect(row?.detail).toContain("cn_1");
+  });
+
+  test("dry run → ping the amount it would refund + a dry-run log row", async () => {
+    const { log, notifier, lifecycle } = setup({
+      kind: "dry_run",
+      invoiceId: "in_1",
+      amountCents: 2988,
+      detail: "x",
+    });
+    await lifecycle.apply(upgrade());
+
+    const ping = notifier.messages.find((m) => m.includes("shortfall"));
+    expect(ping).toContain("$29.88");
+    expect(ping).toContain("COUPON_SHORTFALL_REFUND_DRY_RUN");
+    const row = log.entries.find((e) => e.action === "COUPON_SHORTFALL_REFUND");
+    expect(row?.detail).toMatch(/^dry run — /);
+  });
+
+  test("failed → 🚨 ping with the manual steps, and the webhook still succeeds", async () => {
+    const { log, notifier, lifecycle } = setup({
+      kind: "failed",
+      invoiceId: "in_1",
+      amountCents: 2988,
+      error: "card_declined",
+    });
+    await expect(lifecycle.apply(upgrade())).resolves.toBeUndefined();
+
+    const ping = notifier.messages.find((m) => m.includes("shortfall"));
+    expect(ping).toContain("🚨");
+    expect(ping).toContain("$29.88");
+    expect(ping).toMatch(/credit note/i);
+    expect(log.entries.some((e) => e.action === "COUPON_SHORTFALL_REFUND")).toBe(true);
+  });
+
+  test("nothing owed / duplicate delivery → no shortfall ping and no log row", async () => {
+    for (const outcome of [
+      { kind: "none", reason: "no paid plan-change invoice" } as const,
+      { kind: "already_refunded", invoiceId: "in_1", creditNoteId: "cn_1" } as const,
+    ]) {
+      const { log, notifier, lifecycle } = setup(outcome);
+      await lifecycle.apply(upgrade());
+      expect(notifier.messages.some((m) => m.includes("shortfall"))).toBe(false);
+      expect(log.entries.some((e) => e.action === "COUPON_SHORTFALL_REFUND")).toBe(false);
+    }
   });
 });
 

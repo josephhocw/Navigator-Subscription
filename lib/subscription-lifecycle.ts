@@ -54,6 +54,7 @@ import {
   type CouponManager,
   type CouponSyncResult,
 } from "./coupon-sync-stripe.js";
+import type { ShortfallOutcome } from "./coupon-shortfall-stripe.js";
 import {
   NoopTelegramGroupRemover,
   type TelegramGroupRemover,
@@ -120,6 +121,15 @@ function summariseRemoval(result: RemovalResult): string {
   return parts.join("; ");
 }
 
+/** What the coupon-shortfall refund needs from the plan-change handler. */
+interface ShortfallContext {
+  /** The Stripe event's created time; absent = don't refund (operator scripts). */
+  eventCreated: Date | undefined;
+  /** The primary row — the payer, who gets the refund and the Status Log row. */
+  subscriber: Subscriber;
+  previousPlan: string;
+}
+
 function isSameSubscriberRow(row: Subscriber, target: Subscriber): boolean {
   if (Number.isInteger(target.rowIndex) && target.rowIndex > 0) {
     return row.rowIndex === target.rowIndex;
@@ -158,18 +168,36 @@ export class SubscriptionLifecycle {
   // Only ever SWAPS an existing discount. It never grants one: eligibility (new
   // 2026 prices, Pepperstone account in col S) stays Joseph's decision.
   // ---------------------------------------------------------------------------
-  private syncCoupon(subscriptionId: string, newPlanType: string): Promise<unknown>[] {
+  //
+  // `shortfall` is passed ONLY on the immediate plan-change path (upgrade /
+  // switch): the portal charges the proration invoice before the swap lands,
+  // so after a live swap the coupon manager refunds what the new coupon would
+  // have taken off (see lib/coupon-shortfall.ts). Without an event time (an
+  // operator script building the action by hand) no refund is asked for.
+  // ---------------------------------------------------------------------------
+  private syncCoupon(
+    subscriptionId: string,
+    newPlanType: string,
+    shortfall?: ShortfallContext
+  ): Promise<unknown>[] {
     if (this.coupons.configured === false) return [];
-    return [this.applyCouponSync(subscriptionId, newPlanType)];
+    return [this.applyCouponSync(subscriptionId, newPlanType, shortfall)];
   }
 
   private async applyCouponSync(
     subscriptionId: string,
-    newPlanType: string
+    newPlanType: string,
+    shortfall?: ShortfallContext
   ): Promise<void> {
     let result: CouponSyncResult;
     try {
-      result = await this.coupons.sync(subscriptionId, newPlanType);
+      result = await this.coupons.sync(
+        subscriptionId,
+        newPlanType,
+        shortfall?.eventCreated
+          ? { refundShortfall: { eventCreated: shortfall.eventCreated } }
+          : undefined
+      );
     } catch (err) {
       const detail = escapeHtml(err instanceof Error ? err.message : String(err));
       await this.pingTv(
@@ -212,6 +240,104 @@ export class SubscriptionLifecycle {
     }
 
     console.log(`COUPON_SYNC ${subscriptionId} (${result.route}): ${result.summary}`);
+    await this.pingTv(lines.join("\n"));
+
+    if (result.shortfall && shortfall) {
+      await this.reportCouponShortfall(result.shortfall, shortfall, newPlanType);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Coupon shortfall refund — report what the coupon manager did.
+  //
+  // Quiet (console only) when nothing was owed or our credit note already
+  // exists (a redelivered event — duplicates log nothing, as everywhere else).
+  // Otherwise one Status Log row (COUPON_SHORTFALL_REFUND, Detail prefixed
+  // `dry run — ` in dry-run, like TELEGRAM_REMOVED) and one ping. Never throws.
+  // ---------------------------------------------------------------------------
+  private async reportCouponShortfall(
+    outcome: ShortfallOutcome,
+    ctx: ShortfallContext,
+    newPlanType: string
+  ): Promise<void> {
+    const { subscriber, previousPlan } = ctx;
+    const money = (cents: number | undefined) =>
+      cents === undefined ? "the shortfall" : `$${(cents / 100).toFixed(2)} SGD`;
+
+    if (outcome.kind === "none") {
+      console.log(`COUPON_SHORTFALL_REFUND ${subscriber.email}: none — ${outcome.reason}`);
+      return;
+    }
+    if (outcome.kind === "already_refunded") {
+      console.log(
+        `COUPON_SHORTFALL_REFUND ${subscriber.email}: already refunded on ${outcome.invoiceId} (${outcome.creditNoteId})`
+      );
+      return;
+    }
+
+    const who = [
+      `<b>Name:</b> ${escapeHtml(subscriber.customerName)}`,
+      `<b>Email:</b> ${escapeHtml(subscriber.email)}`,
+      `<b>Plan:</b> ${escapeHtml(previousPlan)} → ${escapeHtml(newPlanType)}`,
+    ];
+    let detail: string;
+    let lines: string[];
+
+    if (outcome.kind === "refunded") {
+      detail = `refunded ${money(outcome.amountCents)} on ${outcome.invoiceId} (credit note ${outcome.creditNoteId}); ${outcome.detail}`;
+      lines = [
+        `<b>✅ Coupon shortfall refunded</b>`,
+        ...who,
+        `<b>Refunded:</b> ${money(outcome.amountCents)} to the card`,
+        `<b>Invoice:</b> ${escapeHtml(outcome.invoiceId)} (credit note ${escapeHtml(outcome.creditNoteId)})`,
+        escapeHtml(outcome.detail),
+      ];
+    } else if (outcome.kind === "dry_run") {
+      detail = `dry run — would refund ${money(outcome.amountCents)} on ${outcome.invoiceId}; ${outcome.detail}`;
+      lines = [
+        `<b>💸 Coupon shortfall — dry run</b>`,
+        ...who,
+        `<b>Would refund:</b> ${money(outcome.amountCents)} on ${escapeHtml(outcome.invoiceId)}`,
+        escapeHtml(outcome.detail),
+        `<i>COUPON_SHORTFALL_REFUND_DRY_RUN is on — set it to false to refund automatically. Until then refund it by hand: Stripe → Invoices → ${escapeHtml(outcome.invoiceId)} → Create credit note → ${money(outcome.amountCents)} → refund to the card.</i>`,
+      ];
+    } else {
+      // needs_human / failed — the subscriber is still out of pocket.
+      const why = outcome.kind === "failed" ? `Stripe error: ${outcome.error}` : outcome.reason;
+      const owed = outcome.amountCents;
+      detail =
+        `NOT refunded — ${why}` +
+        (outcome.invoiceId ? ` (invoice ${outcome.invoiceId})` : "") +
+        (owed !== undefined ? `; owed ${money(owed)}` : "");
+      const invoice = outcome.invoiceId
+        ? escapeHtml(outcome.invoiceId)
+        : "the upgrade invoice (billing reason: subscription update)";
+      const amount =
+        owed !== undefined
+          ? money(owed)
+          : "new coupon × (new-plan line ÷ full plan price) − any discount already on that line";
+      lines = [
+        `<b>🚨 Coupon shortfall — refund NOT issued, do it by hand</b>`,
+        ...who,
+        escapeHtml(why),
+        ...(owed !== undefined ? [`<b>Owed:</b> ${money(owed)}`] : []),
+        `<i>The upgrade was charged without the new Pepperstone discount. Fix: Stripe → Invoices → ${invoice} → Create credit note → custom amount ${amount} → refund to the card. Check it hasn't been refunded already.</i>`,
+      ];
+    }
+
+    console.log(`COUPON_SHORTFALL_REFUND ${subscriber.email} — ${detail}`);
+    // Derived data — a failed append must never fail the webhook.
+    await this.eventLog
+      .record({
+        email: subscriber.email,
+        stripeSubscriptionId: subscriber.stripeSubscriptionId,
+        action: "COUPON_SHORTFALL_REFUND",
+        plan: newPlanType,
+        previousPlan,
+        coupon: true,
+        detail,
+      })
+      .catch(() => {});
     await this.pingTv(lines.join("\n"));
   }
 
@@ -1156,8 +1282,14 @@ export class SubscriptionLifecycle {
     await this.runSideEffects("PLAN_CHANGED", [
       // An upgrade can cross the tier boundary (single → combo/All Markets),
       // and Stripe applies it immediately, so the coupon has to follow now.
-      // There is no UPGRADE_SCHEDULED event to catch this later.
-      ...this.syncCoupon(action.stripeSubscriptionId, action.newPlanType),
+      // There is no UPGRADE_SCHEDULED event to catch this later. The upgrade
+      // invoice was already charged without the new coupon, so a live swap
+      // also refunds that shortfall (lib/coupon-shortfall.ts).
+      ...this.syncCoupon(action.stripeSubscriptionId, action.newPlanType, {
+        eventCreated: action.eventCreated,
+        subscriber: existing,
+        previousPlan: oldPlanType,
+      }),
       ...this.tvRemove(existing.tradingViewUsername, oldPlanType),
       ...this.tvGrant(existing.tradingViewUsername, action.newPlanType),
       ...this.telegramRemoveAfterPlanChange(existing, action.newPlanType, oldPlanType),
