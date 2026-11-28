@@ -120,13 +120,47 @@ describe("handleChatMemberUpdate", () => {
     expect(rec.pings.some((p) => p.includes("fail-open") || p.includes("sheet"))).toBe(true);
   });
 
-  it("kicks a no-username joiner from a market group but not from main", async () => {
+  it("kicks a no-username non-subscriber from both a market group and main", async () => {
     const { deps, rec } = makeDeps([]);
     await handleChatMemberUpdate(joinEvent(-100, 42, undefined), deps);
     expect(rec.kicks).toEqual([{ chatId: -100, userId: "42" }]);
     rec.kicks.length = 0;
     await handleChatMemberUpdate(joinEvent(-500, 43, undefined), deps);
+    expect(rec.kicks).toEqual([{ chatId: -500, userId: "43" }]);
+  });
+
+  it("kicks a non-subscriber with a username from the main group and pings", async () => {
+    const { deps, rec } = makeDeps([]);
+    await handleChatMemberUpdate(joinEvent(-500, 42, "stranger"), deps);
+    expect(rec.kicks).toEqual([{ chatId: -500, userId: "42" }]);
+    expect(rec.pings.some((p) => p.includes("stranger") && p.includes("not-found"))).toBe(true);
+  });
+
+  it("lets a no-username subscriber into main by their col-P User ID", async () => {
+    const a = row({ telegramUsername: "kingsmen777", telegramUserId: "42", currentPlan: "US" });
+    const { deps, rec } = makeDeps([a]);
+    await handleChatMemberUpdate(joinEvent(-500, 42, undefined), deps);
     expect(rec.kicks).toEqual([]);
+    expect(rec.mainWrites).toEqual([{ rowIndex: a.rowIndex, value: "2026-08-19" }]);
+  });
+
+  it("lets a whitelisted User ID into main with no username, even when the sheet is down", async () => {
+    const { deps, rec } = makeDeps([], {
+      whitelist: new Set(["joseph_ho", "8770844694"]),
+      listAll: async () => { throw new Error("sheets down"); },
+    });
+    const summary = await handleChatMemberUpdate(joinEvent(-500, 8770844694, undefined), deps);
+    expect(rec.kicks).toEqual([]);
+    expect(summary).toContain("whitelisted");
+  });
+
+  it("a no-username joiner to main fails OPEN when the sheet is down (could be a subscriber by ID)", async () => {
+    const { deps, rec } = makeDeps([], {
+      listAll: async () => { throw new Error("sheets down"); },
+    });
+    const summary = await handleChatMemberUpdate(joinEvent(-500, 43, undefined), deps);
+    expect(rec.kicks).toEqual([]);
+    expect(summary).toContain("fail-open");
   });
 
   it("allows an unrecognised-plan holder but pings Joseph to fix col F", async () => {
@@ -232,9 +266,9 @@ describe("main group tracking (col W)", () => {
     expect(rec.mainWrites).toEqual([]);
   });
 
-  it("a guest join to the main group writes nothing (no rows to stamp)", async () => {
+  it("a whitelisted join to the main group writes nothing (no rows to stamp)", async () => {
     const { deps, rec } = makeDeps([]);
-    await handleChatMemberUpdate(joinEvent(-500, 42, "stranger"), deps);
+    await handleChatMemberUpdate(joinEvent(-500, 42, "joseph_ho"), deps);
     expect(rec.mainWrites).toEqual([]);
   });
 

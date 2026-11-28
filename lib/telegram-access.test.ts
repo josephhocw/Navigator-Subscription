@@ -137,15 +137,44 @@ describe("evaluateJoin — market groups (ports test_access.py)", () => {
   });
 });
 
-describe("evaluateJoin — main group (lenient)", () => {
-  it("welcomes a guest who is not in the sheet", () => {
-    const v = evaluateJoin("stranger", MAIN_GROUP, [], NO_WHITELIST);
-    expect(v).toEqual({ decision: "allow", rowsToUpdate: [], reason: "guest" });
+describe("evaluateJoin — main group (strict since 2026-11-28)", () => {
+  it("kicks someone who is not in the sheet", () => {
+    expect(verdictOf(evaluateJoin("stranger", MAIN_GROUP, [], NO_WHITELIST, "99"))).toBe("kick:not-found");
   });
 
-  it("welcomes a joiner with no username", () => {
-    const v = evaluateJoin(undefined, MAIN_GROUP, [], NO_WHITELIST);
-    expect(v).toEqual({ decision: "allow", rowsToUpdate: [], reason: "guest" });
+  it("kicks a no-username joiner who matches no row", () => {
+    expect(verdictOf(evaluateJoin(undefined, MAIN_GROUP, [], NO_WHITELIST, "99"))).toBe("kick:no-username");
+  });
+
+  it("allows a no-username joiner whose User ID is in col P of a live row", () => {
+    const live = row({ telegramUsername: "kingsmen777", telegramUserId: "534697345", currentPlan: "US" });
+    const v = evaluateJoin(undefined, MAIN_GROUP, [live], NO_WHITELIST, "534697345");
+    expect(v).toEqual({ decision: "allow", rowsToUpdate: [live], reason: "entitled" });
+  });
+
+  it("allows a joiner whose username changed but whose User ID is in col P", () => {
+    const live = row({ telegramUsername: "oldname", telegramUserId: "77", currentPlan: "US" });
+    expect(evaluateJoin("newname", MAIN_GROUP, [live], NO_WHITELIST, "77").decision).toBe("allow");
+  });
+
+  it("a User ID match on CANCELLED rows only is still a kick", () => {
+    const dead = row({ telegramUsername: "oldname", telegramUserId: "77", status: "CANCELLED", currentPlan: "US" });
+    expect(verdictOf(evaluateJoin(undefined, MAIN_GROUP, [dead], NO_WHITELIST, "77"))).toBe("kick:cancelled");
+  });
+
+  it("a blank col P never matches a joiner (no User ID given)", () => {
+    const live = row({ telegramUsername: "joe", telegramUserId: "", currentPlan: "US" });
+    expect(verdictOf(evaluateJoin(undefined, MAIN_GROUP, [live], NO_WHITELIST))).toBe("kick:no-username");
+  });
+
+  it("allows a whitelisted username with no sheet row", () => {
+    const v = evaluateJoin("Friend", MAIN_GROUP, [], new Set(["friend"]), "5");
+    expect(v).toEqual({ decision: "allow", rowsToUpdate: [], reason: "whitelisted" });
+  });
+
+  it("allows a whitelisted numeric User ID with no username", () => {
+    const v = evaluateJoin(undefined, MAIN_GROUP, [], new Set(["8770844694"]), "8770844694");
+    expect(v).toEqual({ decision: "allow", rowsToUpdate: [], reason: "whitelisted" });
   });
 
   it("kicks only when ALL rows are CANCELLED", () => {

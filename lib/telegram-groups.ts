@@ -28,7 +28,7 @@ export const MAIN_MARKET = "MAIN";
 /** Statuses that lose access. ACTIVE, CANCELLATION_SCHEDULED, PAYMENT_FAILED,
  *  TRIAL_ACTIVE and TRIAL_CANCELLATION_SCHEDULED are all still entitled —
  *  mirrors access.py BARRED_STATUSES in the bot repo. */
-const BARRED_STATUSES = new Set(["CANCELLED", "TRIAL_CANCELLED"]);
+export const BARRED_STATUSES = new Set(["CANCELLED", "TRIAL_CANCELLED"]);
 
 export interface GroupConfig {
   /** Stable key used in logs and pings, e.g. "HK_MARKET". */
@@ -110,7 +110,11 @@ export function groupsToRemove(
 }
 
 /**
- * Whitelisted usernames are never removed from anything.
+ * Whitelisted accounts are never removed from anything.
+ *
+ * An entry is either a username or a numeric Telegram User ID — the ID form is
+ * for accounts with no username (a friend let into the main group). Telegram
+ * usernames must start with a letter, so an all-digit entry can only be an ID.
  *
  * `whitelist` entries must ALREADY be normalised (see normaliseTelegramUsername);
  * loadWhitelistFromEnv() guarantees this. An un-normalised Set silently matches
@@ -118,10 +122,13 @@ export function groupsToRemove(
  */
 export function isWhitelisted(
   username: string | undefined | null,
-  whitelist: Set<string>
+  whitelist: Set<string>,
+  userId?: string | number | null
 ): boolean {
   const u = normaliseTelegramUsername(username);
-  return u !== "" && whitelist.has(u);
+  if (u !== "" && whitelist.has(u)) return true;
+  const id = userId == null ? "" : String(userId).trim();
+  return /^\d+$/.test(id) && whitelist.has(id);
 }
 
 /**
@@ -201,7 +208,7 @@ export function loadGroupsFromEnv(env: Env = process.env): GroupConfig[] {
   return groups;
 }
 
-/** Usernames never removed from anything. Mirrors config.py WHITELIST. */
+/** Usernames and numeric User IDs never removed from anything (comma-separated). */
 export function loadWhitelistFromEnv(env: Env = process.env): Set<string> {
   const raw = env.TELEGRAM_KICK_WHITELIST ?? "";
   return new Set(
@@ -458,7 +465,7 @@ export class TelegramGroupApi implements TelegramGroupRemover {
         : {}),
     };
 
-    if (isWhitelisted(input.telegramUsername, this.whitelist)) {
+    if (isWhitelisted(input.telegramUsername, this.whitelist, input.telegramUserId)) {
       return { ...base, reason: "whitelisted" };
     }
 

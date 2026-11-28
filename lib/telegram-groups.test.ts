@@ -210,6 +210,14 @@ describe("isWhitelisted", () => {
   it("is false for an empty username", () => {
     expect(isWhitelisted("", whitelist)).toBe(false);
   });
+
+  it("matches a numeric User ID entry, for accounts with no username", () => {
+    const ids = new Set(["joseph_ho", "8770844694"]);
+    expect(isWhitelisted(undefined, ids, "8770844694")).toBe(true);
+    expect(isWhitelisted("", ids, " 8770844694 ")).toBe(true);
+    expect(isWhitelisted(undefined, ids, "123")).toBe(false);
+    expect(isWhitelisted(undefined, ids, "")).toBe(false);
+  });
 });
 
 describe("hasUnrecognisedLivePlan", () => {
@@ -651,6 +659,25 @@ describe("TelegramGroupApi.removeFromGroups", () => {
     });
     expect(result.reason).toBe("whitelisted");
     expect(result.removed).toEqual([]);
+    expect(methods()).toEqual([]);
+  });
+
+  it("does nothing for a whitelisted User ID (col P)", async () => {
+    const { impl, methods } = fakeFetch({});
+    const api = new TelegramGroupApi({
+      token: "T",
+      groups: TWO_GROUPS,
+      whitelist: new Set(["8770844694"]),
+      dryRun: false,
+      fetchImpl: impl,
+    });
+
+    const result = await api.removeFromGroups({
+      telegramUserId: "8770844694",
+      telegramUsername: "",
+      allSubscribers: [],
+    });
+    expect(result.reason).toBe("whitelisted");
     expect(methods()).toEqual([]);
   });
 

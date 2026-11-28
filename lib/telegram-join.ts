@@ -93,20 +93,19 @@ export async function handleChatMemberUpdate(
   const handle = username ? `@${escapeHtml(username)}` : `(no username, ID ${userId})`;
   const tag = deps.dryRun ? "[DRY RUN] " : "";
 
-  // Sheet-independent verdicts first, mirroring bot.py's ordering. These two
-  // inline checks deliberately duplicate evaluateJoin's first two branches
-  // (no-username, then whitelist) so those verdicts survive a Sheets outage —
-  // a ghost joiner is still kicked and a whitelisted account is still let in
-  // even when the sheet can't be read. evaluateJoin stays the single decision
-  // authority for every sheet-dependent verdict below.
+  // Sheet-independent verdicts first. These inline checks deliberately
+  // duplicate evaluateJoin's whitelist and market-group no-username branches so
+  // those verdicts survive a Sheets outage — a whitelisted account is still let
+  // in and a ghost joiner is still kicked from a market group even when the
+  // sheet can't be read. A no-username joiner to the MAIN group needs the sheet
+  // (they may be a subscriber matched by col-P User ID), so it fails open like
+  // any other join. evaluateJoin stays the single decision authority for every
+  // sheet-dependent verdict below.
   let verdict: JoinVerdict | undefined;
-  if (!normaliseTelegramUsername(username)) {
-    verdict =
-      group.market === MAIN_MARKET
-        ? { decision: "allow", rowsToUpdate: [], reason: "guest" }
-        : { decision: "kick", reason: "no-username" };
-  } else if (isWhitelisted(username, deps.whitelist)) {
+  if (isWhitelisted(username, deps.whitelist, userId)) {
     verdict = { decision: "allow", rowsToUpdate: [], reason: "whitelisted" };
+  } else if (!normaliseTelegramUsername(username) && group.market !== MAIN_MARKET) {
+    verdict = { decision: "kick", reason: "no-username" };
   }
 
   if (!verdict) {
@@ -127,7 +126,7 @@ export async function handleChatMemberUpdate(
         .catch(() => {});
       return `${tag}fail-open: allowed ${handle} into ${group.key} (sheet unreachable)`;
     }
-    verdict = evaluateJoin(username, group, all, deps.whitelist);
+    verdict = evaluateJoin(username, group, all, deps.whitelist, userId);
   }
 
   if (verdict.decision === "kick") {
