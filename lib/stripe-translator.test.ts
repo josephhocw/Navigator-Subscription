@@ -314,6 +314,66 @@ describe("cancellation scheduled / undone (isTrial)", () => {
       expect.objectContaining({ kind: "CANCELLATION_UNDONE", isTrial: false })
     );
   });
+
+  // Moving a scheduled cancellation to an earlier date by hand (YAP KIN FUNG,
+  // 2026-12-01: period-end cancel on 9 Feb moved to cancel_at 10 Dec after a 2/3
+  // refund). Stripe flips cancel_at_period_end true -> false in the same write,
+  // which used to read as an undo: sheet back to ACTIVE and a "still active" email.
+  test("moving a period-end cancellation to an explicit cancel_at → CANCELLATION_SCHEDULED on the new date, not UNDONE", async () => {
+    const DEC_10 = 1796918340; // 10 Dec 2026 23:59 SGT
+    const FEB_9 = 1802188740; // 9 Feb 2027 23:59 SGT
+    const sub = {
+      id: "sub_resched",
+      status: "active",
+      cancel_at: DEC_10,
+      cancel_at_period_end: false,
+      cancellation_details: { comment: null, feedback: null, reason: null },
+      items: { data: [{ current_period_end: DEC_10 }] },
+    };
+    const event = updatedEvent(sub, { cancel_at: FEB_9, cancel_at_period_end: true });
+
+    const actions = await translate(event, noopStripe);
+    expect(actions.map((a) => a.kind)).not.toContain("CANCELLATION_UNDONE");
+    expect(actions).toContainEqual(
+      expect.objectContaining({
+        kind: "CANCELLATION_SCHEDULED",
+        accessEndDate: new Date(DEC_10 * 1000),
+        isTrial: false,
+      })
+    );
+  });
+
+  test("moving cancel_at from one date to another → CANCELLATION_SCHEDULED on the new date", async () => {
+    const sub = {
+      id: "sub_resched_at",
+      status: "active",
+      cancel_at: 1_796_000_000,
+      cancel_at_period_end: false,
+      cancellation_details: { comment: null, feedback: null, reason: null },
+      items: { data: [{ current_period_end: 1_801_000_000 }] },
+    };
+    const event = updatedEvent(sub, { cancel_at: 1_801_000_000 });
+
+    const actions = await translate(event, noopStripe);
+    expect(actions).toContainEqual(
+      expect.objectContaining({ kind: "CANCELLATION_SCHEDULED", accessEndDate: new Date(1_796_000_000 * 1000) })
+    );
+  });
+
+  test("cancel_at_period_end cleared while cancel_at stays set on the same date → neither SCHEDULED nor UNDONE", async () => {
+    const sub = {
+      id: "sub_same_date",
+      status: "active",
+      cancel_at: 1_801_000_000,
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: 1_801_000_000 }] },
+    };
+    const event = updatedEvent(sub, { cancel_at_period_end: true });
+
+    const kinds = (await translate(event, noopStripe)).map((a) => a.kind);
+    expect(kinds).not.toContain("CANCELLATION_UNDONE");
+    expect(kinds).not.toContain("CANCELLATION_SCHEDULED");
+  });
 });
 
 describe("subscription deleted (win-back detection)", () => {

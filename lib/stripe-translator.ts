@@ -766,16 +766,30 @@ async function translateSubscriptionUpdated(
   //   1. cancel_at changes from null to a timestamp (current portal behavior)
   //   2. cancel_at_period_end flips to true (older behavior)
   // We detect both for scheduling, and the reverse for undoing.
+  // A third case: the cancellation date is MOVED (by hand in the dashboard/API,
+  // e.g. a period-end cancel brought forward to an agreed date). Stripe then clears
+  // cancel_at_period_end in the same write while cancel_at still holds a date, so an
+  // undo is only real when no cancellation is left at all (2026-12-01: moving
+  // YAP KIN FUNG's 9 Feb cancel to 10 Dec read as an undo — sheet set back to
+  // ACTIVE and a "your subscription is still active" email went out).
+  const stillCancelling = !!subscription.cancel_at || subscription.cancel_at_period_end === true;
   const cancelViaAt =
     "cancel_at" in prevAttr && prevAttr["cancel_at"] === null && !!subscription.cancel_at;
   const cancelViaPeriodEnd =
     "cancel_at_period_end" in prevAttr && subscription.cancel_at_period_end === true;
+  const rescheduledViaAt =
+    "cancel_at" in prevAttr &&
+    prevAttr["cancel_at"] !== null &&
+    !!subscription.cancel_at &&
+    prevAttr["cancel_at"] !== subscription.cancel_at;
   const undoViaAt =
-    "cancel_at" in prevAttr && prevAttr["cancel_at"] !== null && subscription.cancel_at === null;
+    "cancel_at" in prevAttr && prevAttr["cancel_at"] !== null && subscription.cancel_at === null &&
+    !stillCancelling;
   const undoViaPeriodEnd =
-    "cancel_at_period_end" in prevAttr && subscription.cancel_at_period_end === false;
+    "cancel_at_period_end" in prevAttr && subscription.cancel_at_period_end === false &&
+    !stillCancelling;
 
-  if (cancelViaAt || cancelViaPeriodEnd) {
+  if (cancelViaAt || cancelViaPeriodEnd || rescheduledViaAt) {
     const accessEndSeconds =
       subscription.cancel_at ||
       subscriptionPeriodEnd(subscription) ||
@@ -810,7 +824,7 @@ async function translateSubscriptionUpdated(
   if (
     "cancellation_details" in prevAttr &&
     (subscription.cancel_at || subscription.cancel_at_period_end) &&
-    !cancelViaAt && !cancelViaPeriodEnd && !undoViaAt && !undoViaPeriodEnd
+    !cancelViaAt && !cancelViaPeriodEnd && !rescheduledViaAt && !undoViaAt && !undoViaPeriodEnd
   ) {
     actions.push({
       kind: "CANCELLATION_REASON_RECEIVED",
