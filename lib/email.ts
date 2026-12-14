@@ -1621,7 +1621,7 @@ export async function sendEventDepositEmail(reg: Registration, cfg: EventConfig)
 ${plainWell(details)}
     <tr><td class="em-pad" style="padding:20px 40px 0;">
       ${para(`Your ${cfg.depositText} deposit comes back to you in full after you attend. It goes back to the PayNow account you paid from.`, 0, 12)}
-      ${para(`Can't make it? Let us know by ${cfg.cancelByText} and we'll refund you too.`, 0, 0)}
+      ${para(`Can't make it? WhatsApp Joseph at <a href="${WHATSAPP_JOSEPH_LINK}" style="color:${BLUE}; font-weight:700; text-decoration:none;">8200 7039</a> or message <a href="${TELEGRAM_JOSEPH_LINK}" style="color:${BLUE}; font-weight:700; text-decoration:none;">@Joseph_Ho</a> on Telegram by ${cfg.cancelByText}, and we'll refund you too.`, 0, 0)}
     </td></tr>`;
 
   const contentRows = [
@@ -1648,7 +1648,7 @@ Venue: ${cfg.venue}
 
 Your ${cfg.depositText} deposit comes back to you in full after you attend. It goes back to the PayNow account you paid from.
 
-Can't make it? Let us know by ${cfg.cancelByText} and we'll refund you too.
+Can't make it? WhatsApp Joseph at 8200 7039 (${WHATSAPP_JOSEPH_LINK}) or message @Joseph_Ho on Telegram (${TELEGRAM_JOSEPH_LINK}) by ${cfg.cancelByText}, and we'll refund you too.
 
 See you there!
 Need help? Message @Joseph_Ho on Telegram`;
