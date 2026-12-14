@@ -32,7 +32,7 @@ export interface EventConfig {
   dateText: string; // "Saturday, 9 January 2027"
   timeText: string; // "2pm to 5pm"
   venue: string;
-  cancelByText: string; // last day to cancel for a refund, e.g. "Thursday, 7 January"
+  cancelByText: string; // last day to cancel for a refund, e.g. "Saturday, 2 January"
   depositText: string; // "$30 SGD"
   seats: number;
   sheetId: string;
@@ -47,7 +47,7 @@ export const EVENTS: Record<string, EventConfig> = {
     dateText: "Saturday, 9 January 2027",
     timeText: "2pm to 5pm",
     venue: "250 North Bridge Road, #06-00 Raffles City Tower, Singapore 179101",
-    cancelByText: "Thursday, 7 January",
+    cancelByText: "Saturday, 2 January",
     depositText: "$30 SGD",
     seats: 70,
     sheetId: "1wsnl5_Ofx5rj9JYcgnihXhsKh7tR83PSVmDIS-r_mUI",
