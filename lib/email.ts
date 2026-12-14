@@ -16,6 +16,8 @@ import {
   type MarketLink,
 } from "./plans.js";
 import { sgd } from "./annual-pricing.js";
+import { escapeHtml } from "./html-escape.js";
+import type { EventConfig, Registration } from "./event-deposit.js";
 
 const resend = () => new Resend(process.env.RESEND_API_KEY!);
 
@@ -1594,4 +1596,68 @@ Joseph
 RHO Navigator`;
 
   await sendEmail({ to: email, subject, html, text, from: PERSONAL_FROM });
+}
+
+// --- Event seat deposit confirmation (lib/event-deposit.ts) ---
+//
+// Sent when someone pays an event's refundable seat deposit through its
+// payment link. The event details come from the EVENTS config, so a future
+// event needs no change here.
+
+export async function sendEventDepositEmail(reg: Registration, cfg: EventConfig): Promise<void> {
+  const name = escapeHtml(reg.name);
+  const detailRow = (label: string, value: string) =>
+    `<p style="margin:0 0 10px; font-family:${FONT}; font-size:17px; line-height:1.5; color:${BODY_TEXT};"><strong style="color:${INK};">${label}:</strong> ${value}</p>`;
+
+  const details = [
+    detailRow("Date", cfg.dateText),
+    detailRow("Time", cfg.timeText),
+    detailRow("Venue", cfg.venue),
+  ].join("\n");
+
+  const bodyRow = `    <tr><td class="em-pad" style="padding:16px 40px 0;">
+      ${para(`Thanks for registering for Robin's ${cfg.title}. Your seat is saved.`, 0, 0)}
+    </td></tr>
+${plainWell(details)}
+    <tr><td class="em-pad" style="padding:20px 40px 0;">
+      ${para(`Your ${cfg.depositText} deposit comes back to you in full after you attend. It goes back to the PayNow account you paid from.`, 0, 12)}
+      ${para(`Can't make it? Let us know by ${cfg.cancelByText} and we'll refund you too.`, 0, 0)}
+    </td></tr>`;
+
+  const contentRows = [
+    titleRow("Your seat is confirmed", `Hi ${name},`),
+    bodyRow,
+    footerRow([SUPPORT_LINE], "See you there"),
+  ].join("\n");
+
+  const html = emailShell({
+    title: "Your seat is confirmed",
+    preheader: `${cfg.title}: ${cfg.dateText}, ${cfg.timeText}`,
+    contentRows,
+  });
+
+  const text = `Your seat is confirmed
+
+Hi ${reg.name},
+
+Thanks for registering for Robin's ${cfg.title}. Your seat is saved.
+
+Date: ${cfg.dateText}
+Time: ${cfg.timeText}
+Venue: ${cfg.venue}
+
+Your ${cfg.depositText} deposit comes back to you in full after you attend. It goes back to the PayNow account you paid from.
+
+Can't make it? Let us know by ${cfg.cancelByText} and we'll refund you too.
+
+See you there!
+Need help? Message @Joseph_Ho on Telegram`;
+
+  await sendEmail({
+    to: reg.email,
+    subject: `Your seat is confirmed: ${cfg.title}, ${cfg.dateText}`,
+    html,
+    text,
+    from: PERSONAL_FROM,
+  });
 }

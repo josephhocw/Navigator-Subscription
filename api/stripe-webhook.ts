@@ -39,6 +39,8 @@ import {
   sendAnnualSwitchEmail,
 } from "../lib/email.js";
 import { notifyAdmin } from "../lib/telegram.js";
+import { eventForSession, handleEventDeposit } from "../lib/event-deposit.js";
+import { liveDepositDeps } from "../lib/event-deposit-live.js";
 import {
   TradingViewAccessClient,
   NoopTradingViewGranter,
@@ -258,6 +260,22 @@ export default async function handler(
   // return 500. Stripe will retry the event automatically on 5xx.
   // ---------------------------------------------------------------------------
   try {
+    // Event seat deposits (one-off payment links, lib/event-deposit.ts) are not
+    // subscriptions: they get their own registrations sheet and email.
+    if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
+      const session = event.data.object as Stripe.Checkout.Session;
+      const eventConfig = eventForSession(session);
+      if (eventConfig) {
+        const outcome = await handleEventDeposit(session, eventConfig, liveDepositDeps);
+        console.log(`Event deposit ${eventConfig.key}: ${outcome} | ${session.id}`);
+        res.status(200).json({ received: true });
+        return;
+      }
+    }
+
     const actions = await translate(event, stripeClient);
     if (actions.length === 0) {
       console.log(`No actions for event type: ${event.type}`);

@@ -141,7 +141,7 @@ function getAuth() {
   });
 }
 
-function getSheets(): sheets_v4.Sheets {
+export function getSheets(): sheets_v4.Sheets {
   return google.sheets({ version: "v4", auth: getAuth() });
 }
 
