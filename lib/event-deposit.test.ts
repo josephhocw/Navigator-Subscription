@@ -13,6 +13,8 @@ import {
   EVENTS,
   eventForSession,
   findCurrentSubscriber,
+  eventLinkTarget,
+  eventBySlug,
   handleEventDeposit,
   normaliseTelegram,
   parseRegistration,
@@ -101,15 +103,46 @@ describe("findCurrentSubscriber", () => {
   const reg = parseRegistration(session());
   test("matches a live row by email, case-insensitively", () => {
     const row = { email: "tan@example.com", mobileNumber: "", status: "ACTIVE", customerName: "Tan" };
-    expect(findCurrentSubscriber(reg, [row])).toBe(row);
+    expect(findCurrentSubscriber(reg, [row])).toEqual({ row, matchedOn: "email" });
   });
   test("matches a live row by mobile without the +65", () => {
     const row = { email: "other@x.com", mobileNumber: "91234567", status: "TRIAL_ACTIVE", customerName: "Tan" };
-    expect(findCurrentSubscriber(reg, [row])).toBe(row);
+    expect(findCurrentSubscriber(reg, [row])).toEqual({ row, matchedOn: "mobile" });
+  });
+  test("matches a live row by full name in any word order and case", () => {
+    const row = { email: "other@x.com", mobileNumber: "", status: "ACTIVE", customerName: "AH KOW TAN" };
+    expect(findCurrentSubscriber(reg, [row])).toEqual({ row, matchedOn: "name" });
+  });
+  test("an email or mobile match beats a name match on an earlier row", () => {
+    const byName = { email: "a@x.com", mobileNumber: "", status: "ACTIVE", customerName: "Tan Ah Kow" };
+    const byEmail = { email: "tan@example.com", mobileNumber: "", status: "ACTIVE", customerName: "T" };
+    expect(findCurrentSubscriber(reg, [byName, byEmail])).toEqual({ row: byEmail, matchedOn: "email" });
+  });
+  test("a one-word name never matches", () => {
+    const one = parseRegistration(
+      session({ custom_fields: [{ key: "fullname", type: "text", text: { value: "Tan" } }] as any, customer_details: { email: "z@z.com", phone: "", name: null } as any })
+    );
+    const row = { email: "other@x.com", mobileNumber: "", status: "ACTIVE", customerName: "Tan" };
+    expect(findCurrentSubscriber(one, [row])).toBeNull();
   });
   test("former subscribers are welcome", () => {
-    const row = { email: "tan@example.com", mobileNumber: "", status: "CANCELLED", customerName: "Tan" };
+    const row = { email: "tan@example.com", mobileNumber: "", status: "CANCELLED", customerName: "Tan Ah Kow" };
     expect(findCurrentSubscriber(reg, [row])).toBeNull();
+  });
+});
+
+describe("eventLinkTarget", () => {
+  test("payment page while seats are left", () => {
+    const link = { active: true, restrictions: { completed_sessions: { count: 12, limit: 71 } } };
+    expect(eventLinkTarget(link, CFG)).toBe(CFG.paymentUrl);
+  });
+  test("waitlist once the limit is reached or the link is off", () => {
+    expect(eventLinkTarget({ active: true, restrictions: { completed_sessions: { count: 71, limit: 71 } } }, CFG)).toBe(CFG.waitlistUrl);
+    expect(eventLinkTarget({ active: false, restrictions: null }, CFG)).toBe(CFG.waitlistUrl);
+  });
+  test("the slug finds the event", () => {
+    expect(eventBySlug("outlook")?.linkId).toBe(LINK);
+    expect(eventBySlug("nope")).toBeNull();
   });
 });
 
@@ -143,7 +176,7 @@ describe("handleEventDeposit", () => {
       subscribers: [{ email: "tan@example.com", mobileNumber: "", status: "ACTIVE", customerName: "Tan Ah Kow" }],
     });
     expect(await handleEventDeposit(session(), CFG, f.deps)).toBe("subscriber");
-    expect(f.rows[0][5]).toBe("YES (ACTIVE)");
+    expect(f.rows[0][5]).toBe("YES, same email (ACTIVE)");
     expect(f.emails).toHaveLength(0);
     expect(f.pings[0]).toContain("current Navigator subscriber");
   });

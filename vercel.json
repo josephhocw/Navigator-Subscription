@@ -12,7 +12,15 @@
     { "path": "/api/standardise-trial-ends", "schedule": "0 14 * * *" },
     { "path": "/api/telegram-sweep", "schedule": "0 4 * * *" }
   ],
+  "rewrites": [
+    { "source": "/outlook", "destination": "/api/event-link?slug=outlook" }
+  ],
   "redirects": [
+    {
+      "source": "/waitlist",
+      "destination": "https://docs.google.com/forms/d/e/1FAIpQLSeLechBknjVmn2tW-AgKlevXbkTk0BW3brR40Qd-3sPsUn25g/viewform",
+      "permanent": false
+    },
     {
       "source": "/trial",
       "destination": "https://buy.stripe.com/00w00l5GIgJR9Mh0lq4ow0n",

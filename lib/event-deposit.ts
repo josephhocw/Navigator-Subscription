@@ -37,6 +37,9 @@ export interface EventConfig {
   seats: number;
   sheetId: string;
   tab: string;
+  slug: string; // rho-navigator.com/<slug> opens the payment page, or the waitlist once full
+  paymentUrl: string;
+  waitlistUrl: string;
 }
 
 // Keyed by Stripe payment link id.
@@ -52,6 +55,10 @@ export const EVENTS: Record<string, EventConfig> = {
     seats: 70,
     sheetId: "1wsnl5_Ofx5rj9JYcgnihXhsKh7tR83PSVmDIS-r_mUI",
     tab: "Registrations",
+    slug: "outlook",
+    paymentUrl: "https://book.stripe.com/3cIeVf3yAdxF0bHecg4ow0o",
+    waitlistUrl:
+      "https://docs.google.com/forms/d/e/1FAIpQLSeLechBknjVmn2tW-AgKlevXbkTk0BW3brR40Qd-3sPsUn25g/viewform",
   },
 };
 
@@ -123,17 +130,54 @@ function phoneKey(phone: string): string {
   return digits.length >= 8 ? digits.slice(-8) : "";
 }
 
-/** The current subscriber row this registration matches by email or mobile, if any. */
-export function findCurrentSubscriber(
-  reg: Registration,
-  rows: Pick<SheetRow, "email" | "mobileNumber" | "status" | "customerName">[]
-): Pick<SheetRow, "email" | "mobileNumber" | "status" | "customerName"> | null {
+/**
+ * Name words, lower-cased and sorted, so "Tan Ah Kow" and "AH KOW TAN" match.
+ * Fewer than two words is too weak to match on, so it returns "".
+ */
+export function nameKey(name: string): string {
+  const words = name.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+  return words.length >= 2 ? words.sort().join(" ") : "";
+}
+
+type SubscriberRow = Pick<SheetRow, "email" | "mobileNumber" | "status" | "customerName">;
+
+export interface SubscriberMatch {
+  row: SubscriberRow;
+  matchedOn: "email" | "mobile" | "name";
+}
+
+/**
+ * The current subscriber this registration matches, if any. Email and mobile
+ * are certain; a full-name match alone is a likely match (Joseph, 2026-12-14:
+ * a matching name probably is a subscriber). Certain matches win over a name.
+ */
+export function findCurrentSubscriber(reg: Registration, rows: SubscriberRow[]): SubscriberMatch | null {
   const email = reg.email.toLowerCase();
   const phone = phoneKey(reg.phone);
+  const name = nameKey(reg.name);
+  let byName: SubscriberMatch | null = null;
   for (const row of rows) {
     if (!CURRENT_STATUSES.has(row.status.trim().toUpperCase())) continue;
-    if (email && row.email.trim().toLowerCase() === email) return row;
-    if (phone && phoneKey(row.mobileNumber) === phone) return row;
+    if (email && row.email.trim().toLowerCase() === email) return { row, matchedOn: "email" };
+    if (phone && phoneKey(row.mobileNumber) === phone) return { row, matchedOn: "mobile" };
+    if (!byName && name && nameKey(row.customerName) === name) byName = { row, matchedOn: "name" };
+  }
+  return byName;
+}
+
+/** Where rho-navigator.com/<slug> sends people: the payment page while seats are left. */
+export function eventLinkTarget(
+  link: { active: boolean; restrictions?: { completed_sessions?: { count: number; limit: number } } | null },
+  cfg: EventConfig
+): string {
+  const done = link.restrictions?.completed_sessions;
+  const full = !link.active || (done != null && done.count >= done.limit);
+  return full ? cfg.waitlistUrl : cfg.paymentUrl;
+}
+
+export function eventBySlug(slug: string): { linkId: string; cfg: EventConfig } | null {
+  for (const [linkId, cfg] of Object.entries(EVENTS)) {
+    if (cfg.slug === slug) return { linkId, cfg };
   }
   return null;
 }
@@ -191,16 +235,22 @@ export async function handleEventDeposit(
   const existing = await deps.listSessionIds(cfg);
   if (existing.includes(reg.sessionId)) return "duplicate";
 
-  const subscriber = findCurrentSubscriber(reg, await deps.getSubscriberRows());
-  const note = subscriber ? `YES (${subscriber.status})` : "";
+  const match = findCurrentSubscriber(reg, await deps.getSubscriberRows());
+  const subscriber = match?.row ?? null;
+  const note = !match
+    ? ""
+    : match.matchedOn === "name"
+      ? `LIKELY, same name (${match.row.status})`
+      : `YES, same ${match.matchedOn} (${match.row.status})`;
   await deps.appendRow(cfg, registrationRow(reg, note));
   const count = existing.length + 1;
 
   const who = escapeHtml([reg.name, reg.phone, reg.telegram, reg.email].filter(Boolean).join(" · "));
   if (subscriber) {
     await deps.notify(
-      `⚠️ <b>${cfg.title}: a current Navigator subscriber registered</b> (${count}/${cfg.seats})\n` +
-        `${who}\nMatches sheet row: ${escapeHtml(subscriber.customerName || subscriber.email)} (${subscriber.status})\n` +
+      `⚠️ <b>${cfg.title}: ${match!.matchedOn === "name" ? "probably" : "a current"} Navigator subscriber registered</b> (${count}/${cfg.seats})\n` +
+        `${who}\nSame ${match!.matchedOn} as sheet row: ${escapeHtml(subscriber.customerName || subscriber.email)} ` +
+        `(${escapeHtml(subscriber.email)}, ${subscriber.status})\n` +
         `No confirmation email sent. Refund the deposit if they shouldn't attend.`
     );
     return "subscriber";
